@@ -3288,6 +3288,14 @@ $("safety-close").onclick = () => closeDialog($("safety-dialog"));
 
 $("menu-btn").onclick = (e) => { e.stopPropagation(); $("menu").hidden = !$("menu").hidden; };
 $("chat-menu-btn").onclick = openChatMenu;
+// FreeCore suite switcher (launcher.js, loaded from index.html). Falls back to
+// the FreeCore hub if the launcher couldn't load (offline, blocked).
+$("freeapps-btn").onclick = (e) => {
+  e.stopPropagation();
+  $("menu").hidden = true;
+  if (window.FreeCoreLauncher) window.FreeCoreLauncher.open();
+  else location.href = "https://a-hackers-guide.github.io/FreeCore/";
+};
 document.addEventListener("click", (e) => {
   $("menu").hidden = true;
   $("chat-menu").hidden = true;
