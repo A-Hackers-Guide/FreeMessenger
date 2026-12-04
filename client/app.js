@@ -1,4 +1,5 @@
 import "./compat.js";
+import * as Adapt from "./adapt.js";
 import * as E2E from "./crypto.js";
 import { uuid, clear, readFileText, openDialog, closeDialog, copyText, AudioCtx, canCall } from "./compat.js";
 import { request, createConnection } from "./transport.js";
@@ -18,6 +19,8 @@ import * as BigFile from "./bigfile.js";
 import * as VR from "./vr.js";
 import * as Services from "./services.js";
 import * as Powerups from "./powerups.js";
+import * as Folders from "./folders.js";
+import { openPicker, pickerOpen } from "./palette.js";
 
 window.FM_LOADED = true;
 
@@ -1036,7 +1039,7 @@ function renderChats() {
   const ul = $("contacts");
   clear(ul);
   const all = Object.keys(chats).filter((id) => (chats[id].last || id === active || chats[id].draft) && !!chats[id].locked === showLocked)
-    .filter((id) => chatFilter === "all" || (chatFilter === "unread" ? chats[id].unread || chats[id].markedUnread : chatFilter === "groups" ? isGroup(id) || isBroadcast(id) : !isGroup(id) && !isBroadcast(id)));
+    .filter(matchesFilter);
   const archived = all.filter((id) => chats[id].archived);
   const ids = all.filter((id) => !!chats[id].archived === showArchived)
     .sort((a, b) => (chats[b].pinnedChat ? 1 : 0) - (chats[a].pinnedChat ? 1 : 0) || (chats[b].last || 0) - (chats[a].last || 0));
@@ -1057,8 +1060,55 @@ function renderChats() {
   }
   for (const id of ids) ul.appendChild(chatRow(id));
   $("contacts-empty").hidden = ids.length > 0 || showArchived || showLocked || chatFilter !== "all";
-  document.querySelectorAll("#chat-filters button").forEach((b) => b.classList.toggle("on", b.dataset.f === chatFilter));
+  renderFolderChips();
   Stories.render();
+}
+
+function matchesFilter(id) {
+  const c = chats[id];
+  if (chatFilter === "unread") return !!(c.unread || c.markedUnread);
+  if (chatFilter === "groups") return isGroup(id) || isBroadcast(id);
+  if (chatFilter === "people") return !isGroup(id) && !isBroadcast(id);
+  if (chatFilter.slice(0, 2) === "f:") return Folders.has(chatFilter.slice(2), id);
+  return true;
+}
+
+// The user's own folders sit after All / Unread / Groups / People, then "＋".
+function renderFolderChips() {
+  const bar = $("chat-filters");
+  if (!bar) return;
+  const folders = Folders.list();
+  if (chatFilter.slice(0, 2) === "f:" && !Folders.get(chatFilter.slice(2))) chatFilter = "all";
+  Array.prototype.slice.call(bar.querySelectorAll("[data-folder], .folder-add")).forEach((b) => bar.removeChild(b));
+  for (const f of folders) {
+    const b = document.createElement("button");
+    b.dataset.f = "f:" + f.id;
+    b.dataset.folder = f.id;
+    b.textContent = f.name;
+    b.title = "Folder · tap again to edit";
+    bar.appendChild(b);
+  }
+  const add = document.createElement("button");
+  add.className = "folder-add";
+  add.textContent = "＋";
+  add.title = "New folder";
+  add.setAttribute("aria-label", "New folder");
+  bar.appendChild(add);
+  bar.querySelectorAll("button[data-f]").forEach((b) => b.classList.toggle("on", b.dataset.f === chatFilter));
+}
+
+function chatChoices() {
+  return Object.keys(chats).filter((id) => (chats[id].last || chats[id].draft) && !chats[id].locked)
+    .sort((a, b) => (chats[b].last || 0) - (chats[a].last || 0))
+    .map((id) => ({ id, title: chatTitle(id) }));
+}
+
+function editFolder(folder) {
+  Folders.edit(folder, chatChoices(), (f, err) => {
+    if (err) return toast(err);
+    chatFilter = f ? "f:" + f.id : chatFilter;
+    renderChats();
+  });
 }
 
 function chatRow(id, snippet) {
@@ -1066,6 +1116,7 @@ function chatRow(id, snippet) {
   const li = document.createElement("li");
   li.className = id === active ? "active" : "";
   li.dataset.id = id;
+  li.tabIndex = 0; // keyboard / TV remote can reach it; Enter opens it (adapt.js)
   li.innerHTML = `<span class="avatar"></span><span class="meta"><strong></strong><small></small></span><span class="badge"></span>`;
   const title = chatTitle(id);
   const avatar = li.querySelector(".avatar");
@@ -1867,15 +1918,43 @@ function sendFiles(list) {
 
 // ---------- search ----------
 
+// Search filters, typed or from the chips under the search box:
+// has:photo|video|file|voice|link  from:me|from:<username>  before:/after:YYYY-MM-DD
+const SEARCH_KINDS = {
+  photo: (m) => !!m.file && /^image\//.test(m.file.type || "") && !m.file.sticker,
+  video: (m) => !!m.file && /^video\//.test(m.file.type || "") && !m.file.voice,
+  file: (m) => !!m.file && !m.file.sticker && !m.file.voice && !/^(image|video)\//.test(m.file.type || ""),
+  voice: (m) => !!m.file && !!m.file.voice,
+  link: (m) => /\bhttps?:\/\//i.test(m.text || ""),
+};
+function parseSearch(raw) {
+  const f = { text: "", has: null, from: null, before: 0, after: 0, filtered: false };
+  const day = (s, end) => { const p = s.split("-").map(Number); if (p.length !== 3 || !p[0]) return 0; return new Date(p[0], p[1] - 1, p[2] + (end ? 1 : 0)).getTime(); };
+  f.text = raw.replace(/(^|\s)(has|from|before|after):(\S+)/g, (all, sp, key, val) => {
+    if (key === "has" && SEARCH_KINDS[val.replace(/s$/, "")]) f.has = val.replace(/s$/, "");
+    else if (key === "from") f.from = val.replace(/^@/, "");
+    else if (key === "before") f.before = day(val, false);
+    else if (key === "after") f.after = day(val, true);
+    else return all;
+    f.filtered = true;
+    return sp;
+  }).trim();
+  return f;
+}
+const fileLabel = (m) => !m.file ? "" : m.file.voice ? "🎤 Voice message" : /^image\//.test(m.file.type || "") ? "📷 Photo" : /^video\//.test(m.file.type || "") ? "🎥 Video" : "📎 " + (m.file.name || "File");
+
 function runSearch() {
-  const q = $("search").value.trim().toLowerCase();
+  const raw = $("search").value.trim().toLowerCase();
   const results = $("results");
-  if (!q) return closeSearch();
+  if (!raw) return closeSearch();
+  const f = parseSearch(raw);
+  const q = f.text;
   $("contacts").hidden = true;
   results.hidden = false;
   clear(results);
   let count = 0;
   for (const id of Object.keys(chats)) {
+    if (f.filtered || !q) break;
     if (chatTitle(id).toLowerCase().indexOf(q) !== -1 || id.indexOf(q) !== -1) {
       const li = chatRow(id);
       li.dataset.id = id;
@@ -1886,8 +1965,14 @@ function runSearch() {
   for (const id of Object.keys(chats)) {
     for (const m of loadChat(id).slice().reverse()) {
       if (count >= 60) break;
-      if (m.deleted || m.system || !m.text || m.text.toLowerCase().indexOf(q) === -1) continue;
-      const li = chatRow(id, (m.mine ? "You: " : "") + m.text);
+      if (m.deleted || m.system) continue;
+      if (q && (!m.text || m.text.toLowerCase().indexOf(q) === -1)) continue;
+      if (!q && !m.text && !m.file) continue;
+      if (f.has && !SEARCH_KINDS[f.has](m)) continue;
+      if (f.from && (m.mine ? "me" : m.from || id) !== f.from && !(m.mine && me && f.from === me.username)) continue;
+      if ((f.before && m.ts >= f.before) || (f.after && m.ts < f.after)) continue;
+      if (m.file && (m.file.once || m.file.sticker) && !q) continue;
+      const li = chatRow(id, (m.mine ? "You: " : "") + (m.text || fileLabel(m)));
       li.dataset.id = id;
       li.dataset.mid = m.mid;
       results.appendChild(li);
@@ -1982,6 +2067,10 @@ function mainChatMenu() {
     if (c.archived) { closeChat(); toast("Archived. It comes back when someone writes (unless it's muted)."); } else renderChats();
   }]);
   items.push(["Mark as unread", () => { c.markedUnread = true; saveChats(); closeChat(); }]);
+  items.push(["📁 Add to folder", () => Folders.list().map((f) => [(Folders.has(f.id, id) ? "✓ " : "") + f.name, () => {
+    toast((Folders.toggle(f.id, id) ? "Added to " : "Removed from ") + f.name + ".");
+    renderChats();
+  }]).concat([["＋ New folder…", () => editFolder({ id: "", name: "", chats: [id] })]])]);
   items.push(["Background and animation", () => editChatLook(id)]);
   items.push(["Search in this chat", () => {
     $("chat-search-bar").hidden = false;
@@ -3109,15 +3198,105 @@ function start() {
   connect();
   Push.init({ username: me.username, onOpenChat: (id) => chats[id] && openChat(id) });
   const hash = location.hash.slice(1).toLowerCase();
-  const action = new URLSearchParams(location.search).get("action");
-  if (action) {
-    history.replaceState(null, "", location.pathname + location.hash);
-    if (action === "saved") { ensureChat(me.username); openChat(me.username); }
-    else if (action === "group") openGroupDialog(null);
-    else if (action === "calls") showCalls();
-  }
+  const params = new URLSearchParams(location.search);
+  const action = params.get("action");
+  const shared = takeShare(params);
+  if (action || shared != null) history.replaceState(null, "", location.pathname + location.hash);
+  if (action) runAction(action);
+  if (shared) whenUnlocked(() => shareToChat(shared));
   if (handleJoinLink(hash)) return;
   if (USERNAME.test(hash) && hash !== me.username) openContact(hash);
+}
+
+// ---------- links from other apps and the home screen ----------
+//
+// ?action=new|saved|group|calls  home-screen / Dock shortcuts (manifest.webmanifest)
+// ?share=<text>                  "Send to FreeMessenger" from the other Free apps
+// ?title=&text=&url=             the phone's share sheet (manifest share_target)
+// Signed out, a share waits in this tab until you sign in. Installed apps
+// that are already open get these through launchQueue instead of a reload.
+
+const LAUNCH_HREF = location.href;
+const SHARE_KEY = "fm.pendingShare";
+
+function sharedTextFrom(params) {
+  if (params.get("share") != null) return params.get("share");
+  const title = (params.get("title") || "").trim(), text = (params.get("text") || "").trim(), url = (params.get("url") || "").trim();
+  const parts = [];
+  if (title && text.indexOf(title) === -1 && url.indexOf(title) === -1) parts.push(title);
+  if (text) parts.push(text);
+  if (url && text.indexOf(url) === -1) parts.push(url);
+  return parts.length ? parts.join("\n") : null;
+}
+
+// The text shared by this launch (or one still waiting from before sign-in).
+function takeShare(params) {
+  let text = sharedTextFrom(params);
+  try {
+    if (text == null) text = sessionStorage.getItem(SHARE_KEY);
+    sessionStorage.removeItem(SHARE_KEY);
+  } catch {}
+  return text ? String(text).slice(0, 8000) : null;
+}
+
+function rememberShare(params) {
+  const text = sharedTextFrom(params);
+  if (!text) return false;
+  try { sessionStorage.setItem(SHARE_KEY, text.slice(0, 8000)); } catch {}
+  return true;
+}
+
+function runAction(action) {
+  if (action === "saved") { ensureChat(me.username); openChat(me.username); }
+  else if (action === "group") openGroupDialog(null);
+  else if (action === "calls") showCalls();
+  else if (action === "new") newChat();
+}
+
+function newChat() {
+  if (document.body.classList.contains("in-convo")) closeChat();
+  $("search").value = "";
+  closeSearch();
+  $("add-name").focus();
+}
+
+function whenUnlocked(fn) {
+  if ($("lock").hidden) return fn();
+  const t = setInterval(() => { if ($("lock").hidden) { clearInterval(t); fn(); } }, 400);
+}
+
+// "Send to…": pick a chat (recent first, searchable) and the text lands in
+// its message box, ready to check and send. Never sends by itself.
+function shareToChat(text) {
+  const short = text.length > 140 ? text.slice(0, 137) + "…" : text;
+  openPicker({
+    title: "Send to…",
+    intro: "“" + short + "”",
+    placeholder: "Search chats, or type a username",
+    cancelLabel: "Not now",
+    emptyText: "No chats yet. Type a friend's username above.",
+    items: (q) => {
+      const ids = chatChoices().map((c) => c.id).filter((id) => !chats[id].left && !chats[id].blocked);
+      if (ids.indexOf(me.username) === -1) ids.push(me.username);
+      const list = ids.map((id) => ({ label: chatTitle(id), hint: chats[id] ? chats[id].preview || "" : "", keywords: [id], avatar: (el) => fillAvatar(el, id), run: () => putInComposer(id, text) }));
+      const name = q.trim().toLowerCase().replace(/^@/, "");
+      if (USERNAME.test(name) && name !== me.username && !chats[name])
+        list.push({ label: "New chat with @" + name, icon: "＋", always: true, run: () => openContact(name).then(() => { if (active === name) putInComposer(name, text); }) });
+      return list;
+    },
+  });
+}
+
+function putInComposer(id, text) {
+  if (!chats[id]) ensureChat(id);
+  openChat(id);
+  const ta = $("send-text");
+  if (ta.disabled) return toast("You can't send messages in this chat.");
+  ta.value = ta.value.trim() ? ta.value.replace(/\s+$/, "") + "\n" + text : text;
+  composerChanged();
+  saveComposerDraft();
+  try { ta.focus(); ta.selectionStart = ta.selectionEnd = ta.value.length; } catch {}
+  toast("Ready to send: check the message, then tap Send.");
 }
 
 async function openContact(name) {
@@ -3243,8 +3422,29 @@ $("record-cancel").onclick = () => stopVoice(false);
 $("record-send").onclick = () => stopVoice(true);
 $("draft-cancel").onclick = clearDraft;
 
-$("search").oninput = runSearch;
-$("search").onkeydown = (e) => { if (e.key === "Escape") { $("search").value = ""; closeSearch(); } };
+$("search").oninput = () => { runSearch(); searchChips(); };
+$("search").onkeydown = (e) => { if (e.key === "Escape") { $("search").value = ""; closeSearch(); searchChips(); } };
+// Filter chips (Photos, Links, From me…) under the search box while searching.
+function searchChips() {
+  const v = $("search").value;
+  $("search-filters").hidden = !(v.trim() || document.activeElement === $("search"));
+  $("search-filters").querySelectorAll("button").forEach((b) => b.classList.toggle("on", (" " + v.toLowerCase() + " ").indexOf(" " + b.dataset.q + " ") !== -1));
+}
+$("search").addEventListener("focus", searchChips);
+$("search").addEventListener("blur", () => setTimeout(searchChips, 200));
+$("search-filters").onmousedown = (e) => e.preventDefault(); // keep the search box focused
+$("search-filters").onclick = (e) => {
+  const b = e.target.closest && e.target.closest("button");
+  if (!b) return;
+  e.stopPropagation();
+  const kind = b.dataset.q.split(":")[0];
+  let v = (" " + $("search").value + " ").replace(new RegExp("\\s" + kind + ":\\S+", "gi"), " ");
+  if (!b.classList.contains("on")) v += " " + b.dataset.q;
+  $("search").value = v.replace(/\s+/g, " ").trim() + " ";
+  runSearch();
+  searchChips();
+  $("search").focus();
+};
 $("chat-search").oninput = runChatSearch;
 $("chat-search").onkeydown = (e) => {
   if (e.key === "Enter") { e.preventDefault(); nextChatHit(); }
@@ -3350,7 +3550,13 @@ function closeTop() {
   const d = document.querySelector("dialog[open]"); if (d) { try { d.close(); } catch {} return true; }
   return false;
 }
-Powerups.initShortcuts({ closeTop });
+Powerups.initShortcuts({ closeTop, palette: () => openPalette() });
+// TV remotes, game controllers and headsets (adapt.js): arrows move focus,
+// Enter/A chooses, Back/B closes the top thing or leaves the chat.
+Adapt.initSpatial({ back: () => { if (active && me && $("lock").hidden) closeChat(); } });
+Adapt.gamepadMap[2] = () => { if (active && !$("send-text").disabled) $("send-text").focus(); }; // X: message box
+Adapt.gamepadMap[3] = () => openPalette();                                                         // Y: go to…
+Adapt.gamepadMap[9] = () => { if (me && $("menu").hidden) { $("menu").hidden = false; const b = $("menu").querySelector("button:not([hidden])"); if (b) b.focus(); } }; // Menu
 Powerups.initScrollButton();
 $("backup-btn").onclick = downloadBackup;
 $("banner-backup-btn").onclick = downloadBackup;
@@ -3391,12 +3597,36 @@ window.addEventListener("hashchange", () => {
 
 Push.registerWorker();
 
+// An installed app that's already open is focused instead of reloaded
+// (launch_handler: focus-existing); the shortcut or share arrives here.
+let launchSeen = false;
+if (window.launchQueue && window.launchQueue.setConsumer) {
+  window.launchQueue.setConsumer((p) => {
+    const first = !launchSeen;
+    launchSeen = true;
+    if (!p || !p.targetURL || (first && p.targetURL === LAUNCH_HREF)) return; // this page load already handled it
+    let params;
+    try { params = new URL(p.targetURL).searchParams; } catch { return; }
+    if (!me) { if (rememberShare(params)) $("invite-note").textContent = "Sign in or create an account, then pick who to send your shared text to."; return; }
+    const shared = sharedTextFrom(params);
+    if (params.get("action")) runAction(params.get("action"));
+    if (params.get("open") && chats[params.get("open")]) openChat(params.get("open"));
+    if (shared) whenUnlocked(() => shareToChat(shared.slice(0, 8000)));
+  });
+}
+
 if (me) {
   start();
 } else {
   $("welcome").hidden = false;
   const hash = location.hash.slice(1).toLowerCase();
   if (USERNAME.test(hash)) $("invite-note").textContent = `@${hash} invited you. Pick a username to message them.`;
+  // Shared from another app before signing in: keep it for after.
+  if (rememberShare(new URLSearchParams(location.search))) {
+    $("invite-note").textContent = "Sign in or create an account, then pick who to send your shared text to.";
+    const keep = location.search.slice(1).split("&").filter((kv) => kv && !/^(share|title|text|url)=/.test(kv)).join("&");
+    history.replaceState(null, "", location.pathname + (keep ? "?" + keep : "") + location.hash);
+  }
   // Sign-ups may need an invite code or the admin's approval.
   Relays.pick().then(() => api("/api/signup")).then((r) => {
     const code = new URLSearchParams(location.search).get("invite");
@@ -4076,11 +4306,59 @@ $("quick-form").onsubmit = (e) => {
 function visibleChatIds() {
   return Array.from(document.querySelectorAll("#contacts li[data-id]")).map((li) => li.dataset.id);
 }
+const typingIn = (t) => !!t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable);
+const appVisible = () => !!me && !$("app").hidden && $("lock").hidden;
+
+// Esc with nothing open leaves the chat. Runs before the other Esc handlers
+// so it can tell "nothing was open" from "Esc just closed something".
+window.addEventListener("keydown", (e) => {
+  if ((e.key !== "Escape" && e.key !== "Esc") || !active || !appVisible() || pickerOpen() || Adapt.openLayer() || typingIn(e.target)) return;
+  if (!$("viewer").hidden || !$("chat-search-bar").hidden) return;
+  closeChat();
+}, true);
+
+// Wrap the selection in the composer with formatting marks (formatText).
+function wrapSelection(mark) {
+  const ta = $("send-text");
+  const a = ta.selectionStart, b = ta.selectionEnd;
+  if (a == null) return;
+  const v = ta.value, sel = v.slice(a, b);
+  if (sel && sel.slice(0, mark.length) === mark && sel.slice(-mark.length) === mark && sel.length >= mark.length * 2) {
+    ta.value = v.slice(0, a) + sel.slice(mark.length, sel.length - mark.length) + v.slice(b);
+    ta.selectionStart = a; ta.selectionEnd = b - mark.length * 2;
+  } else {
+    ta.value = v.slice(0, a) + mark + sel + mark + v.slice(b);
+    ta.selectionStart = a + mark.length; ta.selectionEnd = b + mark.length;
+  }
+  composerChanged();
+}
+
 document.addEventListener("keydown", (e) => {
   const mod = e.ctrlKey || e.metaKey;
-  if (mod && e.key.toLowerCase() === "k") { e.preventDefault(); $("search").focus(); return; }
-  if (mod && e.key.toLowerCase() === "e" && active) { e.preventDefault(); toggleEmoji(); return; }
+  const k = (e.key || "").toLowerCase();
+  if (!appVisible()) return;
+  // Ctrl/⌘+K (command palette) is handled in powerups.js via openPalette.
+  if (mod && k === "e" && active && !e.shiftKey && !e.altKey) {
+    // First press puts the cursor in the message box, the next opens emoji.
+    e.preventDefault();
+    if (document.activeElement === $("send-text") || $("send-text").disabled) toggleEmoji(); else $("send-text").focus();
+    return;
+  }
+  // Ctrl+N works in the installed app; browser tabs keep Ctrl+N for a new window, so Alt+N too.
+  if (((mod && !e.altKey) || (e.altKey && !mod)) && k === "n" && !e.shiftKey) { e.preventDefault(); newChat(); return; }
+  if (mod && k === "f" && !e.shiftKey && !e.altKey && active && !$("convo").hidden) {
+    e.preventDefault();
+    $("chat-search-bar").hidden = false;
+    $("chat-search").focus();
+    $("chat-search").select();
+    return;
+  }
+  if (mod && e.target === $("send-text") && !e.altKey) {
+    const mark = !e.shiftKey && k === "b" ? "**" : !e.shiftKey && k === "i" ? "_" : e.shiftKey && k === "x" ? "~" : null;
+    if (mark) { e.preventDefault(); wrapSelection(mark); return; }
+  }
   if (e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+    if (e.defaultPrevented) return; // powerups.js already moved
     const ids = visibleChatIds();
     if (!ids.length) return;
     e.preventDefault();
@@ -4089,6 +4367,80 @@ document.addEventListener("keydown", (e) => {
     if (next) openChat(next);
   }
 });
+
+// ---------- command palette (Ctrl/⌘+K) ----------
+
+function markAllRead() {
+  for (const id of Object.keys(chats)) { chats[id].unread = 0; chats[id].markedUnread = false; chats[id].mentioned = false; }
+  saveChats();
+  renderChats();
+  updateTitle();
+  toast("All chats marked as read.");
+}
+
+function openPalette() {
+  if (!appVisible()) return false;
+  if (pickerOpen()) return true;
+  const shown = (id) => $(id) && !$(id).hidden;
+  const click = (id) => () => $(id).click();
+  const dark = settings.theme === "dark" || (settings.theme === "system" && !!window.matchMedia && matchMedia("(prefers-color-scheme: dark)").matches);
+  const setFilter = (f) => () => { chatFilter = f; showArchived = false; if (document.body.classList.contains("in-convo")) closeChat(); renderChats(); };
+  const actions = [
+    { label: "New chat", icon: "✏️", key: "Alt+N", keywords: ["message", "username", "start", "contact"], run: newChat },
+    { label: "New group", icon: "👥", keywords: ["create"], run: () => openGroupDialog(null) },
+    { label: "New broadcast list", icon: "📢", run: () => openGroupDialog(null, "broadcast") },
+    { label: "Saved messages", icon: "⭐", keywords: ["notes", "self"], run: () => { ensureChat(me.username); openChat(me.username); } },
+    { label: "Starred messages", icon: "🌟", run: showStarred },
+    { label: "Call history", icon: "📞", keywords: ["calls", "missed"], run: showCalls },
+    { label: "Settings", icon: "⚙️", keywords: ["preferences", "options", "privacy", "notifications"], run: openSettings },
+    { label: dark ? "Switch to light theme" : "Switch to dark theme", icon: dark ? "☀️" : "🌙", keywords: ["theme", "dark mode", "light mode"], run: () => {
+      settings.theme = dark ? "light" : "dark"; store.set("settings", settings); applySettings();
+    } },
+    { label: "My profile", icon: "🙂", keywords: ["picture", "status", "name"], run: () => openProfile(me.username) },
+    { label: "Share my link", icon: "🔗", keywords: ["invite"], run: click("share-btn") },
+    { label: "My QR code / scan", icon: "🔳", run: click("qr-btn") },
+    { label: "Post a story", icon: "📸", run: () => Stories.compose() },
+    { label: "Locked chats", icon: "🔒", run: click("locked-btn") },
+    { label: "VR & Loft", icon: "🥽", run: click("vr-btn") },
+    { label: "My services", icon: "🖥️", run: click("services-btn") },
+    shown("admin-btn") && { label: "Admin panel", icon: "🛡️", run: click("admin-btn") },
+    shown("browser-btn") && { label: "Web viewer", icon: "🌐", run: click("browser-btn") },
+    { label: "Install FreeMessenger", icon: "📲", keywords: ["get the app", "download", "android", "iphone", "desktop", "home screen"], run: () => Push.install() },
+    { label: "Download backup", icon: "💾", keywords: ["export", "account", "save"], run: downloadBackup },
+    window.FreeCoreLauncher && { label: "Free apps", icon: "🧩", hint: "Switch to FreeMusic, FreeMaps, FreeVideo…", keywords: ["switcher", "suite", "freecore"], run: () => window.FreeCoreLauncher.open() },
+    { label: "Mark all chats as read", icon: "✔️", run: markAllRead },
+    { label: "New folder", icon: "📁", keywords: ["filter", "tab", "category"], run: () => editFolder(null) },
+    { label: "Show all chats", icon: "💬", keywords: ["filter"], run: setFilter("all") },
+    { label: "Show unread chats", icon: "🔵", keywords: ["filter"], run: setFilter("unread") },
+    { label: "Show groups", icon: "👥", keywords: ["filter"], run: setFilter("groups") },
+    { label: "Show people", icon: "👤", keywords: ["filter", "direct"], run: setFilter("people") },
+    { label: "Keyboard shortcuts", icon: "⌨️", key: "?", keywords: ["help", "keys"], run: () => Powerups.showShortcuts() },
+  ].concat(Folders.list().map((f) => ({ label: "Folder: " + f.name, icon: "📁", keywords: ["filter"], run: setFilter("f:" + f.id) })));
+  if (active && !$("convo").hidden) {
+    actions.unshift(
+      { label: "Search in this chat", icon: "🔍", key: "Ctrl+F", run: () => { $("chat-search-bar").hidden = false; $("chat-search").focus(); } },
+      { label: "Photos, files and links in this chat", icon: "🖼️", keywords: ["media", "gallery", "shared"], run: () => openMedia(active) },
+      { label: "Jump to a date in this chat", icon: "📅", run: () => jumpToDate(active) });
+  }
+  openPicker({
+    title: "Go to…",
+    placeholder: "Search chats and actions",
+    items: (q) => {
+      const ids = Object.keys(chats).filter((id) => (chats[id].last || chats[id].draft || id === active) && !!chats[id].locked === showLocked)
+        .sort((a, b) => (chats[b].last || 0) - (chats[a].last || 0));
+      const chatItems = ids.map((id) => ({ label: chatTitle(id), hint: chats[id].preview || "", keywords: [id, chats[id].nickname || ""], avatar: (el) => fillAvatar(el, id), run: () => openChat(id) }));
+      // No query: a few recent chats first, then every action, then the rest of the chats.
+      const list = q ? chatItems.concat(actions.filter(Boolean)) : chatItems.slice(0, 6).concat(actions.filter(Boolean), chatItems.slice(6));
+      if (q) {
+        const name = q.trim().toLowerCase().replace(/^@/, "");
+        if (USERNAME.test(name) && name !== me.username && !chats[name]) list.push({ label: "Message @" + name, icon: "＋", always: true, run: () => openContact(name) });
+        list.push({ label: "Search all messages for “" + q + "”", icon: "🔍", always: true, run: (text) => { if (document.body.classList.contains("in-convo")) closeChat(); $("search").value = text; runSearch(); $("search").focus(); } });
+      }
+      return list;
+    },
+  });
+  return true;
+}
 
 // ---------- games ----------
 
@@ -4251,7 +4603,15 @@ $("locked-btn").onclick = () => {
 
 // ---------- chat filters ----------
 
-document.querySelectorAll("#chat-filters button").forEach((b) => (b.onclick = () => { chatFilter = b.dataset.f; renderChats(); }));
+// Built-in filters plus the user's folders (folders.js); tap the selected
+// folder again to edit it, "＋" makes a new one.
+$("chat-filters").onclick = (e) => {
+  const b = e.target.closest && e.target.closest("button");
+  if (!b) return;
+  if (b.classList.contains("folder-add")) return editFolder(null);
+  if (b.dataset.folder && chatFilter === b.dataset.f) return editFolder(Folders.get(b.dataset.folder));
+  if (b.dataset.f) { chatFilter = b.dataset.f; renderChats(); }
+};
 
 // ---------- QR code ----------
 

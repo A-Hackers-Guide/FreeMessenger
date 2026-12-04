@@ -753,3 +753,97 @@ body.shake #app { animation: fx-shake .4s linear 4; }
 /* compact density */
 :root[data-density="compact"] #messages .message { margin-top: 1px; }
 :root[data-density="compact"] #messages .bubble { padding-top: 5px; padding-bottom: 5px; }
+
+/* ---------- device adaptation (adapt.js tags <html> the same way as FreeCore) ---------- */
+/* Suite-wide text scale: TV 1.35×, VR 1.2×, × the FreeCore "This device" setting. */
+body { font-size: calc(15px * var(--text-scale, 1)); }
+:root[data-size="small"] body { font-size: calc(13px * var(--text-scale, 1)); }
+:root[data-size="large"] body { font-size: calc(17px * var(--text-scale, 1)); }
+:root[data-size="xlarge"] body { font-size: calc(20px * var(--text-scale, 1)); }
+
+/* Touch: fingers need bigger targets than a mouse. */
+:root[data-input="touch"] .icon { width: 44px; height: 44px; }
+:root[data-input="touch"] .menu button { padding: 12px 14px; min-height: 44px; }
+:root[data-input="touch"] #contacts li, :root[data-input="touch"] #results li { min-height: 62px; }
+:root[data-input="touch"] .chat-filters button { min-height: 34px; padding: 6px 14px; }
+:root[data-input="touch"] button, :root[data-input="touch"] #contacts li { touch-action: manipulation; }
+
+/* Keyboard, remote and controller: always show where focus is. */
+#contacts li:focus-visible, #results li:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+:root[data-input="gamepad"] :focus, :root[data-form="tv"] :focus, :root[data-form="vr"] :focus { outline: 3px solid var(--accent); outline-offset: 2px; }
+:root[data-input="gamepad"] #contacts li:focus, :root[data-form="tv"] #contacts li:focus, :root[data-form="vr"] #contacts li:focus,
+:root[data-form="tv"] #results li:focus, :root[data-form="tv"] .picker-item:focus { outline-offset: -3px; background: rgba(47, 111, 237, .14); background: color-mix(in srgb, var(--accent) 14%, transparent); }
+
+/* TV: read from across the room, inside the overscan-safe area. */
+:root[data-form="tv"] #app { padding: 2.5vh 2.5vw; }
+@media (min-width: 721px) { :root[data-form="tv"] #sidebar { width: 32vw; min-width: 360px; } }
+:root[data-form="tv"] .bar { min-height: 76px; }
+:root[data-form="tv"] .icon { width: 56px; height: 56px; }
+:root[data-form="tv"] .icon svg { width: 28px; height: 28px; }
+:root[data-form="tv"] .avatar { width: 56px; height: 56px; }
+:root[data-form="tv"] .small-avatar { width: 48px; height: 48px; }
+:root[data-form="tv"] #contacts li, :root[data-form="tv"] #results li { padding: 14px; gap: 14px; }
+:root[data-form="tv"] .menu button { padding: 14px 18px; }
+:root[data-form="tv"] .chat-filters button { font-size: .9em; padding: 8px 18px; }
+:root[data-form="tv"] .peer strong { font-size: 1.15em; }
+:root[data-form="tv"] .link, :root[data-form="tv"] .fine, :root[data-form="tv"] .hint { font-size: .85em; }
+:root[data-form="tv"] .badge { font-size: .8em; min-width: 30px; height: 30px; border-radius: 15px; }
+:root[data-form="tv"] .composer textarea { min-height: 56px; }
+:root[data-form="tv"] dialog { max-width: min(760px, calc(100vw - 64px)); padding: 32px; }
+
+/* VR headsets: large, well-spaced targets for a laser pointer. */
+:root[data-form="vr"] .icon { width: 52px; height: 52px; }
+:root[data-form="vr"] #contacts li, :root[data-form="vr"] #results li { min-height: 68px; padding: 12px; }
+:root[data-form="vr"] .menu button { padding: 13px 16px; }
+:root[data-form="vr"] .chat-filters button { min-height: 40px; padding: 8px 16px; }
+:root[data-form="vr"] .composer textarea { min-height: 48px; }
+
+/* Slow devices / data saver: no blur or heavy shadows; less motion when asked. */
+:root[data-lowend] *, :root[data-lowend] *::before, :root[data-lowend] *::after { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
+:root[data-lowend] .menu, :root[data-lowend] dialog, :root[data-lowend] #toast { box-shadow: none; }
+:root[data-reducemotion] *, :root[data-reducemotion] *::before, :root[data-reducemotion] *::after { animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; scroll-behavior: auto !important; }
+:root[data-reducemotion] .effect { display: none; }
+
+/* Installed apps: keep clear of notches and rounded corners in landscape. */
+:root[data-display="standalone"][data-orient="landscape"] #app, :root[data-display="fullscreen"][data-orient="landscape"] #app { padding-left: env(safe-area-inset-left, 0px); padding-right: env(safe-area-inset-right, 0px); }
+:root[data-display="standalone"][data-platform="ios"] #toast, :root[data-display="standalone"][data-platform="ipados"] #toast { bottom: calc(90px + env(safe-area-inset-bottom, 0px)); }
+
+/* Installed on a computer with the title bar hidden: a draggable strip in its place. */
+#fm-titlebar { display: none; }
+:root[data-display="window-controls-overlay"] #fm-titlebar { display: flex; align-items: center; gap: 8px; position: fixed; z-index: 50; left: env(titlebar-area-x, 0); top: env(titlebar-area-y, 0); width: env(titlebar-area-width, 100%); height: env(titlebar-area-height, 33px); padding: 0 12px; font-size: 12px; font-weight: 600; color: var(--muted); background: var(--panel); border-bottom: 1px solid var(--line); -webkit-app-region: drag; app-region: drag; -webkit-user-select: none; user-select: none; }
+.fm-titlebar-logo { width: 16px; height: 16px; border-radius: 4px; background: var(--accent) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M8 10h16v10H14l-6 4z' fill='white'/%3E%3C/svg%3E") center/80% no-repeat; }
+:root[data-display="window-controls-overlay"] #app, :root[data-display="window-controls-overlay"] #welcome { padding-top: env(titlebar-area-height, 33px); }
+:root[data-display="window-controls-overlay"] #call, :root[data-display="window-controls-overlay"] #gcall { top: env(titlebar-area-height, 33px); }
+
+/* Tablets in landscape: chat list and conversation side by side, even on narrow ones. */
+:root[data-form="tablet"][data-orient="landscape"] #sidebar { width: 34vw; min-width: 280px; max-width: 380px; }
+@media (max-width: 720px) {
+  :root[data-form="tablet"][data-orient="landscape"] #sidebar, :root[data-form="tablet"][data-orient="landscape"] body.in-convo #sidebar { display: flex; width: 40%; min-width: 0; border-right: 1px solid var(--line); }
+  :root[data-form="tablet"][data-orient="landscape"] #chat { display: flex; }
+  :root[data-form="tablet"][data-orient="landscape"] .back { display: none; }
+}
+
+/* ---------- chat folders, search filters ---------- */
+.chat-filters .folder-add { font-weight: 700; padding-left: 10px; padding-right: 10px; }
+.search-filters { padding-top: 8px; }
+
+/* ---------- command palette and "Send to…" picker (palette.js) ---------- */
+dialog.picker-dialog { width: 560px; max-width: min(560px, calc(100vw - 32px)); padding: 18px; }
+:root[data-form="tv"] dialog.picker-dialog { width: 760px; }
+.picker-intro { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 6em; overflow: hidden; background: var(--bg); border-radius: 10px; padding: 8px 10px; color: var(--text) !important; font-size: 14px; }
+.picker-input { width: 100%; border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; background: var(--bg); outline: none; margin-bottom: 8px; }
+.picker-list { display: grid; gap: 2px; max-height: 55vh; overflow-y: auto; }
+.picker-item { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 10px; text-align: left; width: 100%; }
+.picker-item.on { background: var(--theirs); }
+.picker-icon { width: 34px; height: 34px; display: grid; place-items: center; flex: none; font-size: 18px; border-radius: 50%; overflow: hidden; }
+.picker-icon.avatar { font-size: 15px; }
+.picker-meta { flex: 1; min-width: 0; display: grid; }
+.picker-meta strong { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.picker-meta small { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.picker-item kbd { font: 11px ui-monospace, Menlo, monospace; color: var(--muted); border: 1px solid var(--line); border-radius: 6px; padding: 1px 6px; flex: none; }
+:root[data-input="touch"] .picker-item { min-height: 52px; }
+
+/* ---------- install guide ---------- */
+.install-steps { margin: 0 0 12px; padding-left: 22px; display: grid; gap: 6px; font-size: 14px; }
+.install-note { margin: 0 0 12px !important; }
+.install-perks { margin: 0 0 12px; padding-left: 18px; color: var(--muted); font-size: 13px; display: grid; gap: 2px; }

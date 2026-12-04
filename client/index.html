@@ -104,6 +104,9 @@
       <div class="search">
         <input id="search" type="search" autocomplete="off" placeholder="Search chats and messages" aria-label="Search chats and messages">
       </div>
+      <div id="search-filters" class="chat-filters search-filters" hidden>
+        <button type="button" data-q="has:photo">📷 Photos</button><button type="button" data-q="has:video">🎥 Videos</button><button type="button" data-q="has:file">📎 Files</button><button type="button" data-q="has:link">🔗 Links</button><button type="button" data-q="has:voice">🎤 Voice</button><button type="button" data-q="from:me">From me</button>
+      </div>
       <form id="add-form" class="add">
         <span>@</span>
         <input id="add-name" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="21" placeholder="Message a username">
@@ -302,7 +305,7 @@
     </label>
     <h3 class="settings-head">Do Not Disturb</h3>
     <div class="setting"><span><input type="checkbox" id="set-dnd"> Silence notifications from</span><span><input type="time" id="set-dnd-from"> to <input type="time" id="set-dnd-to"></span></div>
-    <p class="fine">@mentions still notify you in muted groups. Keyboard: Ctrl/⌘+K search, Ctrl/⌘+E emoji, Alt+↑/↓ switch chats. Long-press or right-click Send for silent sending and effects. Formatting: **bold**, _italic_, ~strike~, `code`, ||spoiler||.</p>
+    <p class="fine">@mentions still notify you in muted groups. Keyboard: Ctrl/⌘+K go to any chat or action, Ctrl/⌘+E message box (twice: emoji), Alt+↑/↓ switch chats, ? for all shortcuts. Long-press or right-click Send for silent sending and effects. Formatting: **bold**, _italic_, ~strike~, `code`, ||spoiler||.</p>
     <p class="fine">Messages are encrypted, but every saved message carries a copy the site admin can read, to stop illegal content. The admin can also see your account details and IP address, and can freeze, time out or ban accounts. Typing and call audio/video aren't saved.</p>
     <h3 class="settings-head">Connection</h3>
     <label class="setting"><span>Backup relays / proxy URLs (one per line). Used if the main relay is blocked.</span></label>
@@ -441,9 +444,12 @@
   </div>
 
   <dialog id="install-dialog" class="install-dialog">
-    <h2>Get the FreeMessenger app</h2>
+    <h2>Install FreeMessenger</h2>
     <p id="install-here" class="install-here"></p>
     <button type="button" id="install-now" class="primary" hidden>Install now</button>
+    <ol id="install-steps" class="install-steps" hidden></ol>
+    <p id="install-note" class="fine install-note" hidden></p>
+    <ul id="install-perks" class="install-perks" hidden></ul>
     <h3 class="settings-head">On other devices</h3>
     <dl class="install-list">
       <dt>📱 Android</dt><dd><a href="https://github.com/A-Hackers-Guide/FreeMessenger/releases/latest/download/FreeMessenger.apk">Download the app (APK)</a>, or in Chrome: ⋮ → <b>Install app</b>.</dd>

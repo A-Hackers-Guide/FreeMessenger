@@ -45,8 +45,11 @@ export function initShortcuts(ctx) {
     const mod = e.ctrlKey || e.metaKey;
     // Esc closes whatever is open
     if (e.key === "Escape") { if (ctx.closeTop && ctx.closeTop()) e.preventDefault(); return; }
-    // Ctrl/Cmd+K focuses search
-    if (mod && (e.key === "k" || e.key === "K")) { const s = $("search"); if (s) { e.preventDefault(); s.focus(); s.select && s.select(); } return; }
+    // Ctrl/Cmd+K opens the command palette (chats + actions), or focuses search
+    if (mod && (e.key === "k" || e.key === "K")) {
+      if (ctx.palette && ctx.palette()) { e.preventDefault(); return; }
+      const s = $("search"); if (s) { e.preventDefault(); s.focus(); s.select && s.select(); } return;
+    }
     if (typingInField(e.target)) return;
     // ? shows the shortcut list
     if (e.key === "?" ) { e.preventDefault(); showShortcuts(); return; }
@@ -64,10 +67,16 @@ export function initShortcuts(ctx) {
 }
 
 const SHORTCUTS = [
-  ["Ctrl / ⌘ + K", "Search chats and messages"],
-  ["Esc", "Close the menu, panel or chat"],
+  ["Ctrl / ⌘ + K", "Jump to a chat or action (command palette)"],
+  ["Ctrl / ⌘ + N  or  Alt + N", "New chat"],
   ["Alt + ↑ / ↓", "Previous / next chat"],
+  ["Ctrl / ⌘ + F", "Search in this chat"],
+  ["Ctrl / ⌘ + E", "Go to the message box (again: emoji)"],
+  ["Ctrl / ⌘ + B, I, Shift+X", "Bold, italic, strikethrough in the message box"],
+  ["↑ in an empty message box", "Edit your last message"],
+  ["Esc", "Close the menu, panel or chat"],
   ["?", "Show this list"],
+  ["Arrows, Enter, Back", "TV remote / game controller: move, choose, go back"],
 ];
 export function showShortcuts() {
   let d = $("shortcuts-dialog");

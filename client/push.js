@@ -9,6 +9,7 @@ import { RELAY_URL } from "./config.js";
 import { request } from "./transport.js";
 import { store } from "./store.js";
 import { unb64 } from "./compat.js";
+import { installSteps, INSTALL_PERKS, device } from "./adapt.js";
 
 const $ = (id) => document.getElementById(id);
 let reg = null;
@@ -61,8 +62,32 @@ function hereText() {
 export function install() {
   $("install-here").textContent = hereText();
   $("install-now").hidden = !installPrompt;
+  fillSteps();
   const d = $("install-dialog");
   if (d.showModal) d.showModal(); else d.setAttribute("open", "");
+}
+
+// Step-by-step instructions for this exact device and browser (the same
+// text as FreeCore's install guide), when there's no install button to press.
+function fillSteps() {
+  const ol = $("install-steps");
+  if (!ol) return;
+  const done = standalone() || inAndroidApp();
+  const s = installSteps("FreeMessenger");
+  const show = !done && !installPrompt;
+  while (ol.firstChild) ol.removeChild(ol.firstChild);
+  if (show) {
+    $("install-here").textContent = (isAndroid() ? "Download the app (APK) below, or install it from this browser" : "On your " + s.where) + " (" + device.label() + "):";
+    s.steps.forEach((t) => { const li = document.createElement("li"); li.textContent = t; ol.appendChild(li); });
+  }
+  ol.hidden = !show;
+  const note = $("install-note");
+  note.textContent = (show && s.note) || "";
+  note.hidden = !note.textContent;
+  const perks = $("install-perks");
+  while (perks.firstChild) perks.removeChild(perks.firstChild);
+  if (!done && (s.can || installPrompt)) INSTALL_PERKS.forEach((t) => { const li = document.createElement("li"); li.textContent = t; perks.appendChild(li); });
+  perks.hidden = !perks.firstChild;
 }
 
 export function initInstall() {
@@ -71,6 +96,7 @@ export function initInstall() {
     installPrompt.prompt();
     installPrompt = null;
     $("install-now").hidden = true;
+    fillSteps();
   };
   $("install-close").onclick = () => { const d = $("install-dialog"); if (d.close) d.close(); else d.removeAttribute("open"); };
   if (standalone() || inAndroidApp()) $("install-btn").hidden = true;
