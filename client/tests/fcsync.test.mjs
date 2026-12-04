@@ -149,7 +149,7 @@ test("chat payloads: exactly { kind, app, sid, m } (plus a group id), at most 1.
   const p = { kind: "fc-sync", app: "video", sid: SID, m: good };
   assert.deepEqual(S.cleanSyncPayload(p), { app: "video", sid: SID, m: good });
   assert.ok(S.cleanSyncPayload({ ...p, gid: "0f0e0d0c-0b0a-4908-8706-050403020100" }));
-  for (const bad of [{ ...p, kind: "loft" }, { ...p, app: "games" }, { ...p, app: ["maps"] }, { ...p, sid: "x" }, { ...p, m: "{}" }, { ...p, m: [good] }, { ...p, text: "hi" },
+  for (const bad of [{ ...p, kind: "loft" }, { ...p, app: "chess" }, { ...p, app: ["maps"] }, { ...p, sid: "x" }, { ...p, m: "{}" }, { ...p, m: [good] }, { ...p, text: "hi" },
     { ...p, from: "alice" }, { ...p, mid: "x" }, { ...p, m: { ...good, pad: "x".repeat(1600) } }, null, [p], "x",
     JSON.parse('{"kind":"fc-sync","app":"video","sid":"' + SID + '","m":{},"__proto__":{"x":1}}')]) assert.equal(S.cleanSyncPayload(bad), null);
 });
@@ -675,7 +675,7 @@ test("validateLoc: valid messages pass fresh and rounded; hostile ones are refus
 test("validateSync still refuses every maps message; the watch / listen sets are unchanged", () => {
   assert.deepEqual([...S.SYNC_APPS], ["video", "music"]);
   assert.deepEqual([...S.SYNC_TYPES], ["hello", "join", "state", "leave"]);
-  assert.deepEqual([...S.RELAY_APPS], ["video", "music", "maps"]);
+  assert.deepEqual([...S.RELAY_APPS], ["video", "music", "maps", "games"]);
   let valid = 0;
   for (const x of [locGood, ...locFuzz(20000, 99)]) {
     const label = typeof x === "string" ? x.slice(0, 160) : JSON.stringify(x)?.slice(0, 160);
@@ -706,7 +706,7 @@ withCore("validateLoc / validateRelayed / validateRelay: the same answers as Fre
   assert.deepEqual([...S.LOC_TYPES], [...M.LOC_TYPES]);
   for (const k of ["raw", "accMin", "accMax", "maxMs", "untilSlackMs"]) assert.equal(S.LOC_LIMITS[k], M.LOC_LIMITS[k], k);
   // The relay's own answers: maps too, as FreeCore reads them with the relay apps.
-  const apps = ["video", "music", "maps"];
+  const apps = ["video", "music", "maps", "games"];
   for (const r of [{ v: 1, type: "relay", sid: SID, app: "maps", status: "ready" }, { v: 1, type: "relay", sid: SID, app: "maps", status: "ended" },
     { v: 1, type: "relay", sid: SID, app: "maps", status: "live" }, { v: 1, type: "relay", sid: SID, app: "games", status: "ready" }]) assert.deepEqual(S.validateRelay(r), M.validateRelay(r, { apps }));
   // The hostile sync vectors still agree through validateRelayed.
@@ -905,9 +905,441 @@ test("app.js: maps icon, labels by role and the live location confirm", () => {
   const el = fn("fcCardEl");
   assert.match(el, /join\.textContent = FcSync\.syncIcon\(live\.app\) \+ FcSync\.joinLabel\(live\.app\)/);
   const bar = fn("renderSyncBar");
-  assert.match(bar, /FcSync\.syncIcon\(s\.app\) \+ FcSync\.barLabel\(s\.app, s\.role\)/);
+  assert.match(bar, /FcSync\.syncIcon\(s\.app\) \+ FcSync\.barLabel\(s\.app, s\.role, s\.game\)/);
   assert.doesNotMatch(app, /"🎧 " : "🍿 "/);
   const ask = fn("askJoinSync");
   assert.match(ask, /live\.app === FcSync\.LOC_APP \? FcSync\.locJoinText\(chatTitle\(chatId\), live\.until\)/);
   assert.ok(ask.indexOf("locJoinText") < ask.indexOf("join.onclick"), "asked before binding");
+});
+
+/* ------------------------------ 6. play together (FreeGames, app "games") */
+// INTEGRATION.md "Play together over fc-sync": validateGame parity with
+// FreeCore (tools/test-games-sync.test.mjs's vectors and fuzz), a games card
+// binds with its game, move / ctl / sync are never coalesced, the host's
+// device lets host: false game messages through only from the one member who
+// joined (kept across a reload, as an index), a guest's device only from the
+// host, and FreeCore's real game sessions + FreeGames' Match through two of
+// these relays in a group with a third member.
+
+const gbase = { v: 1, sid: SID, app: "games", from: "peer_ABC123", seq: 7, at: NOW };
+const ggood = {
+  move: { ...gbase, type: "move", host: true, game: "fourup", r: 0, n: 3, mv: "3", h: "0a1b2c3d" },
+  moveG: { ...gbase, type: "move", host: false, game: "checkers", r: 2, n: 11, mv: "41.32" },
+  state: { ...gbase, type: "state", host: true, game: "flipside", r: 1, n: 9, st: "0".repeat(27) + "21" + "0".repeat(6) + "12" + "0".repeat(27) + ":0", h: "deadbeef", first: "guest" },
+  stateR: { ...gbase, type: "state", host: true, game: "mancala", r: 0, n: 0, st: "4.4.4.4.4.4.0.4.4.4.4.4.4.0:0", h: "00000000", first: "host", resigned: "guest" },
+  sync: { ...gbase, type: "sync", host: false, game: "fourup", r: 0, n: 4, h: "ffffffff" },
+  ctl: { ...gbase, type: "ctl", host: false, game: "mancala", r: 0, act: "rematch" },
+  hello: { ...gbase, type: "hello", host: true, game: "fourup", r: 0, n: 5, h: "12345678", first: "host" },
+  join: { ...gbase, type: "join", host: false },
+  leave: { ...gbase, type: "leave", host: false },
+};
+// FreeCore's hostile vectors (tools/test-games-sync.test.mjs).
+function gameHostile() {
+  const g = ggood, GL = S.GAME_LIMITS;
+  return [
+    null, undefined, 0, "", "null", "[]", [], "{", true, "x".repeat(10),
+    { ...g.move, v: 2 }, { ...g.move, v: "1" }, { ...g.move, v: undefined },
+    { ...g.move, type: "MOVE" }, { ...g.move, type: "relay" }, { ...g.move, type: "loc" }, { ...g.move, type: "chat" }, { ...g.move, type: ["move"] },
+    { ...g.move, app: "video" }, { ...g.move, app: "maps" }, { ...g.move, app: "Games" }, { ...g.move, app: undefined },
+    { ...g.move, sid: "short" }, { ...g.move, sid: SID + "x".repeat(20) }, { ...g.move, sid: "AbCdEfGh/jKlMnOpQrStUv" },
+    { ...g.move, from: "a" }, { ...g.move, from: "has space1" }, { ...g.move, from: null },
+    { ...g.move, seq: -1 }, { ...g.move, seq: 1.5 }, { ...g.move, seq: "7" }, { ...g.move, seq: 2 ** 53 },
+    { ...g.move, at: NaN }, { ...g.move, at: "1765000000000" }, { ...g.move, at: 5 }, { ...g.move, at: NOW - S.SYNC_LIMITS.skewMs - 1 },
+    { ...g.move, host: "true" }, { ...g.move, host: 1 }, { ...g.move, host: null },
+    { ...g.move, game: undefined }, { ...g.move, r: undefined }, { ...g.move, n: undefined }, { ...g.move, mv: undefined },
+    { ...g.state, st: undefined }, { ...g.state, h: undefined }, { ...g.state, first: undefined }, { ...g.state, n: undefined },
+    { ...g.sync, r: undefined }, { ...g.ctl, act: undefined }, { ...g.ctl, r: undefined },
+    { ...g.state, host: false }, { ...g.state, host: undefined }, { ...g.sync, host: true },
+    { ...g.move, game: "chess" }, { ...g.move, game: "FOURUP" }, { ...g.move, game: "__proto__" }, { ...g.move, game: 1 },
+    { ...g.ctl, act: "draw" }, { ...g.ctl, act: "RESIGN" }, { ...g.ctl, act: "" }, { ...g.state, first: "me" }, { ...g.state, first: 0 },
+    { ...g.stateR, resigned: "both" }, { ...g.stateR, resigned: true }, { ...g.stateR, resigned: null },
+    { ...g.move, r: -1 }, { ...g.move, r: GL.round + 1 }, { ...g.move, r: 1.5 }, { ...g.move, r: "0" }, { ...g.move, r: NaN }, { ...g.move, r: Infinity },
+    { ...g.move, n: -1 }, { ...g.move, n: GL.moveNo + 1 }, { ...g.move, n: 0.1 }, { ...g.move, n: null }, { ...g.move, n: [1] },
+    { ...g.move, mv: "" }, { ...g.move, mv: "A" }, { ...g.move, mv: "3 " }, { ...g.move, mv: "..1" }, { ...g.move, mv: "1." }, { ...g.move, mv: "1..2" },
+    { ...g.move, mv: "1234" }, { ...g.move, mv: "1.2.3.4.5.6.7.8.9.10.11.12.13.14.15.16.17" }, { ...g.move, mv: "<b>" }, { ...g.move, mv: 3 }, { ...g.move, mv: "javascript:1" },
+    { ...g.move, h: "0A1B2C3D" }, { ...g.move, h: "0a1b2c3" }, { ...g.move, h: "0a1b2c3dd" }, { ...g.move, h: 12345678 },
+    { ...g.state, st: "" }, { ...g.state, st: "0".repeat(GL.st + 1) }, { ...g.state, st: "ABC" }, { ...g.state, st: "1 2" }, { ...g.state, st: "<svg>" }, { ...g.state, st: ["0"] },
+    { ...g.move, act: "resign" }, { ...g.move, st: "0" }, { ...g.move, first: "host" }, { ...g.ctl, mv: "1" }, { ...g.sync, st: "0" }, { ...g.join, r: 0 }, { ...g.leave, game: "fourup" },
+    { ...g.hello, mv: "1" }, { ...g.hello, item: "x" }, { ...g.hello, until: NOW + 1 }, { ...g.move, t: 1, playing: true, rate: 1 }, { ...g.move, lat: 1, lon: 1, acc: 5 },
+    { ...g.move, extra: 1 }, { ...g.move, constructor: 1 }, { ...g.move, toString: "x" }, { ...g.move, prototype: {} }, { ...g.move, name: "Ann" }, { ...g.move, text: "hi" },
+    JSON.parse('{"__proto__":{"polluted":1},"v":1,"type":"move","sid":"' + SID + '","app":"games","from":"peer_ABC123","seq":7,"at":' + NOW + ',"game":"fourup","r":0,"n":0,"mv":"3"}'),
+    '{"__proto__":{"polluted":1},"v":1,"type":"leave","sid":"' + SID + '","app":"games","from":"peer_ABC123","seq":7,"at":' + NOW + "}",
+    { ...g.state, pad: "x".repeat(900) }, JSON.stringify(g.move) + " ".repeat(GL.raw),
+  ];
+}
+// FreeCore's fuzz (the same keys, junk and mutation rule).
+function gameFuzz(n, seed) {
+  const r = rng(seed);
+  const pick = (a) => a[Math.floor(r() * a.length)];
+  const junk = () => pick([undefined, null, NaN, -Infinity, Infinity, -1, 0, -0, 0.5, 1, 7, 999, 1000, 9999, 10000, 2 ** 53, 1e300,
+    "", "x", "1", "3", "41.32", "1.", "A", "host", "guest", "both", "resign", "rematch", "draw", "fourup", "chess", "deadbeef", "DEADBEEF", "0".repeat(700),
+    true, false, [], [1], {}, { a: 1 }, "\u0000", "‮", "__proto__", "constructor", SID, "abcdefgh", NOW, "games", "video", "maps", "move", "state", "sync", "ctl", "loc"]);
+  const keys = ["v", "type", "sid", "app", "from", "seq", "at", "host", "game", "r", "n", "mv", "h", "st", "first", "resigned", "act", "t", "item", "until", "lat", "__proto__", "constructor", "x"];
+  const bases = Object.values(ggood);
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    const o = JSON.parse(JSON.stringify(pick(bases)));
+    const k = 1 + Math.floor(r() * 3);
+    for (let j = 0; j < k; j++) {
+      const key = pick(keys);
+      if (r() < 0.25) delete o[key];
+      else if (key === "__proto__") Object.defineProperty(o, "__proto__", { value: junk(), enumerable: true, configurable: true, writable: true });
+      else o[key] = junk();
+    }
+    out.push(r() < 0.5 ? o : JSON.stringify(o));
+  }
+  return out;
+}
+
+test("validateGame: valid messages pass fresh; hostile ones are refused, never thrown; the other validators never take one", () => {
+  for (const [k, m] of Object.entries(ggood)) {
+    const v = S.validateGame(m, { now: NOW });
+    assert.notEqual(v, m);
+    assert.deepEqual(v, m, k);
+    assert.deepEqual(S.validateRelayed(m, { now: NOW }), v, "the relay takes it");
+    assert.equal(S.validateSync(m), null);
+    assert.equal(S.validateLoc(m), null);
+  }
+  for (const b of gameHostile()) {
+    assert.equal(S.validateGame(b, { now: NOW }), null, JSON.stringify(b)?.slice(0, 160));
+    assert.equal(S.validateRelayed(b, { now: NOW }), null, "nor the relay: " + JSON.stringify(b)?.slice(0, 120));
+  }
+  const cyc = { ...ggood.move }; cyc.self = cyc;
+  assert.equal(S.validateGame(cyc), null);
+  assert.equal(S.validateGame({ ...ggood.move, n: 10n }), null);
+  assert.equal(S.validateGame({ get v() { throw new Error("boom"); } }), null);
+  assert.equal({}.polluted, undefined);
+  // ...and validateGame never takes a watch / listen / location message.
+  for (const x of [good, locGood, ...fuzzCases(3000, 31), ...locFuzz(3000, 32)]) assert.equal(S.validateGame(x, { now: NOW }), null);
+});
+
+withCore("validateGame / validateRelayed: the same answers as FreeCore's on its hostile vectors and 20,000 fuzz cases", () => {
+  let passed = 0;
+  const types = new Set();
+  for (const x of gameHostile().concat(Object.values(ggood), gameFuzz(20000, 777))) {
+    const label = typeof x === "string" ? x.slice(0, 160) : JSON.stringify(x)?.slice(0, 160);
+    const a = S.validateGame(x, { now: NOW }), b = M.validateGame(x, { now: NOW });
+    assert.deepEqual(a, b, label);
+    assert.deepEqual(S.validateRelayed(x, { now: NOW }), M.validateRelayed(x, { now: NOW }), label);
+    if (a) {
+      passed++; types.add(a.type);
+      assert.equal(Object.getPrototypeOf(a), Object.prototype);
+      assert.ok(JSON.stringify(a).length <= S.GAME_LIMITS.raw);
+    }
+  }
+  assert.ok(passed > 200 && types.size === 7, `some cases stay valid (${passed}, ${[...types]})`);
+  assert.equal(S.GAME_APP, M.GAME_APP);
+  for (const k of ["GAME_IDS", "GAME_TYPES", "GAME_ACTS", "GAME_SIDES"]) assert.deepEqual([...S[k]], [...M[k]], k);
+  assert.deepEqual({ ...S.GAME_LIMITS }, { ...M.GAME_LIMITS });
+  // The relay's own answer for a game, as FreeCore reads it with the relay apps.
+  const r = { v: 1, type: "relay", sid: SID, app: "games", status: "ready" };
+  assert.deepEqual(S.validateRelay(r), M.validateRelay(r, { apps: [...S.RELAY_APPS] }));
+});
+
+const gameCard = (sid = SID, game = "fourup", first = "host") => ({ v: 1, app: "games", kind: "play", title: "Play " + S.GAME_NAMES[game] + " with me",
+  subtitle: "Live in this chat · " + (first === "host" ? "I move first" : "you move first"), route: "#/together/" + game + "?sync=" + sid + "&first=" + first,
+  data: { sync: sid, live: true, game, first } });
+
+test("games card: a kind \"play\" card with its game and first player is live; anything else isn't; labels and the confirm", () => {
+  assert.deepEqual(S.liveCard(gameCard()), { sid: SID, app: "games", card: Fc.validateCard(gameCard()) });
+  for (const g of S.GAME_IDS) for (const first of S.GAME_SIDES) assert.equal(S.liveCard(gameCard(SID, g, first)).card.data.game, g);
+  const base = gameCard();
+  for (const bad of [
+    { ...base, kind: "watch" }, { ...base, kind: "score" }, { ...base, kind: "location" },
+    { ...base, data: { sync: SID, live: true, first: "host" } }, { ...base, data: { sync: SID, live: true, game: "chess", first: "host" } },
+    { ...base, data: { sync: SID, live: true, game: "FOURUP", first: "host" } }, { ...base, data: { sync: SID, live: true, game: "fourup" } },
+    { ...base, data: { sync: SID, live: true, game: "fourup", first: "me" } }, { ...base, data: { sync: "short", live: true, game: "fourup", first: "host" } },
+    { ...base, data: { live: true, game: "fourup", first: "host" } }, { ...base, data: undefined }, { ...base, app: "maps" },
+    { ...base, route: "javascript:alert(1)" }, JSON.stringify(base), null,
+  ]) assert.equal(S.liveCard(bad, { now: NOW }), null, JSON.stringify(bad)?.slice(0, 160));
+  assert.equal(S.joinLabel("games"), "Play");
+  assert.equal(S.syncIcon("games"), "🎲 ");
+  assert.equal(S.barLabel("games", "host", "fourup"), "Playing Four Up (host)");
+  assert.equal(S.barLabel("games", "guest", "mancala"), "Playing Mancala");
+  assert.equal(S.barLabel("games", "guest", "chess"), "Playing");
+  assert.equal(S.barLabel("games", "host"), "Playing");
+  assert.deepEqual(S.GAME_IDS.map(S.gameName), ["Four Up", "Flipside", "Checkers", "Mancala"]);
+  assert.equal(S.gameJoinText("checkers", "Ann"), "Play Checkers with Ann? While this chat is open, FreeMessenger passes your moves between your FreeGames and theirs.");
+  assert.deepEqual(S.cleanSyncPayload({ kind: "fc-sync", app: "games", sid: SID, m: ggood.move }), { app: "games", sid: SID, m: ggood.move });
+});
+
+withCore("games card: what FreeGames' togetherCard makes is recognised", async () => {
+  const Cards = await import(new URL("../../../FreeCore/FreeGames/lib/cards.js", import.meta.url).href);
+  for (const g of S.GAME_IDS) for (const first of S.GAME_SIDES) {
+    const c = Cards.togetherCard({ id: g, name: S.GAME_NAMES[g] }, { sid: SID, first });
+    assert.ok(c, g);
+    assert.deepEqual(S.liveCard(c), { sid: SID, app: "games", card: Fc.validateCard(c) });
+  }
+});
+
+const gmsg = (type, extra = {}, from = "apptab_1", sid = SID) => ({ v: 1, type, sid, app: "games", from, seq: ++seqN, at: NOW, host: false, ...extra });
+const gmove = (n, extra = {}, from) => gmsg("move", { game: "fourup", r: 0, n, mv: String(n % 7), ...extra }, from);
+
+test("games: the host binds with the game; move / ctl / sync are never coalesced, only state is", () => {
+  const d = device();
+  assert.deepEqual(d.relay.bindHost(gameCard(), "alice"), { sid: SID, app: "games", chat: "alice", role: "host", game: "fourup" });
+  assert.deepEqual(d.relay.forChat("alice"), [{ sid: SID, app: "games", role: "host", game: "fourup" }]);
+  d.clock.advance(1);
+  assert.deepEqual(d.relays().at(-1), { v: 1, type: "relay", sid: SID, app: "games", status: "ready" });
+  // A burst far over 10/s: every move and the ctl go out, in order.
+  for (let i = 0; i < 25; i++) d.relay.fromApp(gmove(i, { host: true }));
+  d.relay.fromApp(gmsg("ctl", { host: true, game: "fourup", r: 0, act: "resign" }));
+  assert.equal(d.sent.length, 26);
+  assert.deepEqual(d.sent.slice(0, 25).map((s) => s.p.m.n), [...Array(25).keys()]);
+  assert.equal(d.sent.at(-1).p.m.act, "resign");
+  // States in the same burst: only the newest waits for room; a move after them still goes at once.
+  const st = (n) => gmsg("state", { host: true, game: "fourup", r: 0, n, st: "0".repeat(42) + ":0", h: "0000000" + (n % 10), first: "host" });
+  for (let i = 0; i < 5; i++) d.relay.fromApp(st(i));
+  d.relay.fromApp(gmove(30, { host: true }));
+  assert.equal(d.sent.length, 27);
+  assert.equal(d.sent.at(-1).p.m.type, "move");
+  d.clock.advance(1100);
+  assert.equal(d.sent.length, 28);
+  assert.equal(d.sent.at(-1).p.m.n, 4, "the newest state");
+  // A guest's sync is an event too.
+  const g = device();
+  g.relay.bindGuest(gameCard(), "alice", "alice");
+  for (let i = 0; i < 15; i++) g.relay.fromApp(gmsg("sync", { game: "fourup", r: 0, n: i }, "guesttab1"));
+  assert.equal(g.sent.length, 15);
+  for (const s of [...d.sent, ...g.sent]) assert.deepEqual(s.p.m, S.validateGame(s.p.m));
+});
+
+test("games: on the host's device only the first member who joined can play; on a guest's only the host", () => {
+  const storage = memStorage();
+  const members = ["ann", "bob", "carol", "dave"];
+  const pack = { chat: (id) => "tok_" + id.replace(/\W/g, ""), unchat: (t) => (t === "tok_ggrp" ? "g:grp" : null),
+    member: (c, n) => (members.includes(n) ? String(members.indexOf(n)) : null), unmember: (c, x) => (/^\d$/.test(x) ? members[Number(x)] || null : null) };
+  let h = device({ open: "g:grp", storage, pack });
+  h.relay.bindHost(gameCard(), "g:grp");
+  const p = (m) => ({ kind: "fc-sync", app: "games", sid: SID, m, gid: "x" });
+  // Nobody locked yet: a leave doesn't lock anyone.
+  assert.equal(h.relay.fromChat("g:grp", "dave", p(gmsg("leave", {}, "davetab1"))), false);
+  assert.equal(h.relay.bound(SID).guestMember, undefined);
+  assert.equal(h.relay.size, 1);
+  assert.equal(h.relay.fromChat("g:grp", "carol", p(gmsg("join", {}, "caroltab"))), true, "the first to join");
+  assert.equal(h.relay.bound(SID).guestMember, "carol");
+  assert.equal(h.relay.fromChat("g:grp", "carol", p(gmove(0, {}, "caroltab"))), true);
+  assert.equal(h.relay.fromChat("g:grp", "bob", p(gmove(1, {}, "caroltab"))), false, "someone else, even with her tab id");
+  assert.equal(h.relay.fromChat("g:grp", "bob", p(gmsg("join", {}, "bobtab01"))), false);
+  assert.equal(h.relay.fromChat("g:grp", "dave", p(gmsg("ctl", { game: "fourup", r: 0, act: "resign" }, "davetab1"))), false);
+  assert.equal(h.relay.fromChat("g:grp", "dave", p(gmsg("sync", { game: "fourup", r: 0, n: 0 }, "davetab1"))), false);
+  assert.equal(h.relay.fromChat("g:grp", "dave", p(gmsg("leave", {}, "davetab1"))), false);
+  assert.equal(h.relay.fromChat("g:grp", "carol", p(gmove(1, { host: true }, "caroltab"))), false, "nor as host");
+  assert.equal(h.relay.size, 1);
+  // Stored as her place in the group, never her name; a reload keeps the lock.
+  assert.ok(!/carol|bob|dave|g:grp/.test(storage.dump()), storage.dump());
+  assert.match(storage.dump(), /"guestMember":"2"/);
+  assert.match(storage.dump(), /"game":"fourup"/);
+  h = device({ open: "g:grp", storage, pack });
+  assert.equal(h.relay.bound(SID).guestMember, "carol");
+  assert.equal(h.relay.bound(SID).game, "fourup");
+  assert.equal(h.relay.fromChat("g:grp", "bob", p(gmove(1, {}, "bobtab01"))), false, "still locked after a reload");
+  assert.equal(h.relay.fromChat("g:grp", "carol", p(gmove(1, {}, "caroltab"))), true);
+  h.clock.advance(1);
+  assert.deepEqual(h.got.filter((x) => x.type !== "relay").map((x) => x.type), ["move"]);
+  // Her leave (End) ends the host's binding too: there is nobody else to play.
+  assert.equal(h.relay.fromChat("g:grp", "carol", p(gmsg("leave", {}, "caroltab"))), true);
+  assert.equal(h.relay.size, 0);
+  h.clock.advance(1);
+  assert.equal(h.relays().at(-1).status, "ended");
+  // Junk or unknown members in storage: not restored.
+  const rec = { sid: SID, app: "games", chat: "tok_ggrp", role: "host", guestMember: "1", game: "fourup", since: NOW };
+  storage.setItem("fc-sync.bindings", JSON.stringify([rec]));
+  assert.equal(device({ open: "g:grp", storage, pack }).relay.bound(SID).guestMember, "bob", "a good record is restored");
+  for (const bad of [{ guestMember: "9" }, { guestMember: "" }, { guestMember: 5 }, { guestMember: null }, { game: "chess" }, { game: undefined }, { game: "FOURUP" }]) {
+    storage.setItem("fc-sync.bindings", JSON.stringify([{ ...rec, ...bad }]));
+    assert.equal(device({ open: "g:grp", storage, pack }).relay.size, 0, JSON.stringify(bad));
+  }
+  // The guest's device: only the host member's host: true messages; nobody's host: false ones.
+  const g = device({ open: "g:grp" });
+  g.relay.bindGuest(gameCard(), "g:grp", "ann");
+  assert.equal(g.relay.fromChat("g:grp", "ann", p(gmove(0, { host: true }, "anntab01"))), true);
+  assert.equal(g.relay.fromChat("g:grp", "ann", p(gmove(1, {}, "anntab01"))), false, "even the host's, without host: true");
+  assert.equal(g.relay.fromChat("g:grp", "carol", p(gmove(1, {}, "caroltab"))), false);
+  assert.equal(g.relay.fromChat("g:grp", "carol", p(gmsg("join", {}, "caroltab"))), false, "another guest's join");
+  assert.equal(g.relay.fromChat("g:grp", "carol", p(gmove(1, { host: true }, "fakehost"))), false);
+  assert.equal(g.relay.fromChat("g:grp", "carol", p(gmsg("leave", {}, "caroltab"))), false);
+  assert.equal(g.relay.size, 1);
+  // The guest's own tab never speaks as host.
+  g.relay.fromApp(gmove(1, { host: true }, "mytab001"));
+  g.relay.fromApp(gmove(1, {}, "mytab001"));
+  assert.deepEqual(g.sent.map((s) => s.p.m.host), [false]);
+  // The host's leave ends the guest's.
+  g.relay.fromChat("g:grp", "ann", p(gmsg("leave", { host: true }, "anntab01")));
+  assert.equal(g.relay.size, 0);
+});
+
+test("games: heartbeats keep a long think alive; a reload of the game tab (no leave) keeps the binding; silence ends it", () => {
+  const d = device();
+  d.relay.bindHost(gameCard(), "alice");
+  d.app(gmove(0, { host: true }));
+  // 10 minutes of the opponent thinking: no moves, only the tab's 5 s hellos.
+  for (let t = 0; t < 600; t += 5) { d.app(gmsg("hello", { host: true, game: "fourup", r: 0, n: 1, h: "0a0b0c0d", first: "host", at: d.clock.now() })); d.clock.advance(4999); d.relay.tick(); }
+  assert.equal(d.relay.size, 1);
+  // The game tab reloads: quiet for a few seconds, then the same session says hello again.
+  d.clock.advance(8000); d.relay.tick();
+  d.app(gmsg("hello", { host: true, game: "fourup", at: d.clock.now() }));
+  d.clock.advance(20000); d.relay.tick();
+  assert.equal(d.relay.size, 1);
+  assert.notEqual(d.relays().at(-1).status, "ended");
+  // A background tab (Chrome slows its timers): still alive after 60 s of quiet.
+  d.clock.advance(40000); d.relay.tick();
+  assert.equal(d.relay.size, 1);
+  // The tab closed for good: 150 s of silence ends it.
+  d.clock.advance(95000); d.relay.tick();
+  assert.equal(d.relay.size, 0);
+});
+
+withCore("games: FreeCore's real game sessions + FreeGames' Match through two of these relays in a group: every game, a third member, resign / rematch, reloads, End", async () => {
+  const T = await import(new URL("../../../FreeCore/FreeGames/lib/together.js", import.meta.url).href);
+  const people = ["ann", "bob", "eve"]; // the group "g:grp": ann (device A), bob (device B), eve (only the chat)
+  const pack = { chat: () => "tok_grp", unchat: (t) => (t === "tok_grp" ? "g:grp" : null), member: (c, n) => (people.includes(n) ? String(people.indexOf(n)) : null),
+    unmember: (c, x) => people[Number(x)] || null };
+  function run(game, { seed = 3, first = "host" } = {}) {
+    const clock = clock0();
+    const r = rng(seed);
+    const A = channelGroup(clock), B = channelGroup(clock);
+    const open = { a: "g:grp", b: "g:grp" };
+    const log = [];
+    let relayA = null, relayB = null;
+    const chat = (toRelay, sender) => (c, p) => { log.push({ sender, p: structuredClone(p) }); const copy = structuredClone(p); clock.setTimeout(() => toRelay().fromChat("g:grp", sender, copy), Math.floor(r() * 400)); };
+    const storeA = memStorage();
+    const opts = (ch, side) => ({ channel: ch("fc-sync"), openChat: () => open[side], now: clock.now, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout, pack });
+    relayA = S.syncRelay({ ...opts(A, "a"), send: chat(() => relayB, "ann"), storage: storeA });
+    relayB = S.syncRelay({ ...opts(B, "b"), send: chat(() => relayA, "bob") });
+    const tick = clock.setInterval(() => { relayA.tick(); relayB.tick(); }, 1000);
+    const dev = (session, role, extra = {}) => {
+      const events = [];
+      const match = new T.Match({ game, role, first, ...extra, now: () => clock.now(), onEvent: (k, info) => events.push({ k, ...info }) });
+      const off = T.playTogether(session, match);
+      return { session, match, events, off };
+    };
+    const hs = M.startGameSync({ game }, { channel: A, clock });
+    const card = gameCard(hs.id, game, first);
+    assert.ok(S.liveCard(card));
+    clock.advance(2000);
+    assert.equal(hs.status, "waiting", "the card isn't sent yet");
+    assert.ok(relayA.bindHost(card, "g:grp"), "ann taps Send");
+    const host = dev(hs, "host");
+    clock.advance(6000);
+    // Bob taps Play, confirms; FreeGames opens and he joins there.
+    assert.ok(relayB.bindGuest(card, "g:grp", "ann"));
+    const gs = M.joinGameSync(hs.id, { game }, { channel: B, clock });
+    const guest = dev(gs, "guest");
+    clock.advance(6000);
+    assert.equal(hs.status, "live");
+    assert.equal(gs.status, "live");
+    assert.equal(relayA.bound(hs.id).guestMember, "bob");
+    return { clock, r, A, B, open, log, relayA, relayB, storeA, host, guest, dev, stop: () => clock.clearInterval(tick) };
+  }
+  function playOut(w, devs, { maxPlies = 400, step = 700 } = {}) {
+    for (let i = 0; i < maxPlies; i++) {
+      const d = devs.find((x) => x.match.myTurn && !x.match.pendingSync);
+      if (!d) { if (devs.every((x) => x.match.over)) return i; w.clock.advance(step); continue; }
+      const moves = d.match.myMoves();
+      const res = d.match.move(moves[Math.floor(w.r() * moves.length)]);
+      assert.ok(res.ok, res.error);
+      w.clock.advance(step);
+    }
+    return maxPlies;
+  }
+  // 1. Every game to the end; both boards and results agree.
+  for (const game of S.GAME_IDS) {
+    const w = run(game, { seed: game.length * 13, first: game === "checkers" ? "guest" : "host" });
+    const plies = playOut(w, [w.host, w.guest]);
+    w.clock.advance(6000);
+    assert.ok(w.host.match.over && w.guest.match.over, `${game} finished after ${plies}`);
+    assert.equal(w.host.match.hash, w.guest.match.hash, game);
+    assert.deepEqual(w.host.match.result, w.guest.match.result);
+    const moves = w.log.filter((x) => x.p.m.type === "move");
+    assert.ok(moves.some((x) => x.sender === "ann" && x.p.m.host) && moves.some((x) => x.sender === "bob" && !x.p.m.host));
+    assert.equal(w.log.filter((x) => x.sender === "bob" && x.p.m.host).length, 0);
+    for (const x of w.log) { assert.deepEqual(Object.keys(x.p).sort(), ["app", "kind", "m", "sid"]); assert.ok(JSON.stringify(x.p).length <= S.RELAY_LIMITS.payload); }
+    assert.equal(w.host.events.filter((e) => e.k === "rejected").length + w.guest.events.filter((e) => e.k === "rejected").length, 0, game);
+    w.host.session.end(); w.stop();
+  }
+  // 2. A third member (eve) can't move for either player, as host or as guest.
+  let w = run("fourup", { seed: 8 });
+  assert.equal(w.host.match.move("3").ok, true);
+  w.clock.advance(1500);
+  const sid = w.host.session.id;
+  const eve = (relay, m) => relay.fromChat("g:grp", "eve", { kind: "fc-sync", app: "games", sid, m: { v: 1, sid, app: "games", seq: 1e15, at: w.clock.now(), game: "fourup", ...m } });
+  assert.equal(eve(w.relayA, { type: "move", from: w.guest.session.from, host: false, r: 0, n: 1, mv: "0" }), false, "to ann, as bob's tab");
+  assert.equal(eve(w.relayA, { type: "ctl", from: "eve_0000001", host: false, r: 0, act: "resign" }), false);
+  assert.equal(eve(w.relayA, { type: "join", from: "eve_0000001", host: false }), false);
+  assert.equal(eve(w.relayB, { type: "move", from: w.host.session.from, host: true, r: 0, n: 1, mv: "0" }), false, "to bob, as ann's tab");
+  assert.equal(eve(w.relayB, { type: "state", from: w.host.session.from, host: true, r: 0, n: 0, st: "0".repeat(42) + ":0", h: "00000000", first: "host" }), false);
+  assert.equal(eve(w.relayB, { type: "move", from: "eve_0000001", host: false, r: 0, n: 1, mv: "0" }), false);
+  w.clock.advance(1500);
+  assert.equal(w.host.match.n, 1);
+  assert.equal(w.guest.match.n, 1);
+  assert.equal(w.host.match.over, false);
+  assert.equal(w.guest.match.move("0").ok, true, "the real guest still can");
+  w.clock.advance(1500);
+  assert.equal(w.host.match.hash, w.guest.match.hash);
+  // 3. Resign, rematch (the other side moves first), both asking at once.
+  assert.equal(w.guest.match.resign(), true);
+  w.clock.advance(2000);
+  assert.equal(w.host.match.iWon, true);
+  assert.equal(w.host.match.offerRematch(), true);
+  w.clock.advance(2000);
+  assert.ok(w.guest.events.some((e) => e.k === "rematch-offer"));
+  assert.equal(w.guest.match.acceptRematch(), true);
+  w.clock.advance(2000);
+  for (const d of [w.host, w.guest]) { assert.equal(d.match.round, 1); assert.equal(d.match.first, "guest"); assert.equal(d.match.over, false); }
+  assert.equal(w.guest.match.myTurn, true);
+  w.host.match.resign(); w.clock.advance(2000);
+  assert.equal(w.guest.match.iWon, true);
+  w.host.match.offerRematch(); w.guest.match.offerRematch();
+  w.clock.advance(3000);
+  for (const d of [w.host, w.guest]) { assert.equal(d.match.round, 2); assert.equal(d.match.first, "host"); }
+  // 4. A long think: two minutes without a move, the game stays live.
+  w.clock.advance(120000);
+  assert.equal(w.host.session.status, "live");
+  assert.equal(w.guest.session.status, "live");
+  assert.equal(w.relayA.size + w.relayB.size, 2);
+  // 5. Bob's game tab reloads (no leave), resumes from its sessionStorage, and the game goes on to the end.
+  const store = memStorage();
+  T.saveTogether(store, w.guest.session, w.guest.match, w.clock.now());
+  w.guest.off(); w.guest.session.hidden = true; w.guest.session.end({ remote: true });
+  w.clock.advance(3000);
+  assert.equal(w.relayB.size, 1, "the binding survives a reload of the game tab");
+  assert.equal(w.host.session.ended, false);
+  const rec = T.loadTogether(store, w.clock.now());
+  const gs2 = M.resumeGameSync(rec, { channel: w.B, clock: w.clock });
+  const g2 = w.dev(gs2, "guest", { first: rec.first, round: rec.round, n: rec.n, st: rec.st, resigned: rec.resigned });
+  w.clock.advance(6000);
+  assert.equal(gs2.status, "live");
+  playOut(w, [w.host, g2]);
+  w.clock.advance(6000);
+  assert.ok(w.host.match.over && g2.match.over);
+  assert.equal(w.host.match.hash, g2.match.hash);
+  // 6. Ann's messenger tab reloads: the binding and bob's lock come back from sessionStorage, with no names in it.
+  assert.ok(!/ann|bob|eve|g:grp/.test(w.storeA.dump()), w.storeA.dump());
+  const again = S.syncRelay({ channel: null, send: () => {}, openChat: () => "g:grp", now: w.clock.now, storage: w.storeA, pack });
+  assert.deepEqual(again.bound(sid), { sid, app: "games", chat: "g:grp", role: "host", hostMember: "", game: "fourup", guestMember: "bob" });
+  // 7. End on ann's side (the strip): both games and both bindings end.
+  w.relayA.end(sid, { tellChat: true });
+  w.clock.advance(2000);
+  assert.equal(w.host.session.ended, true);
+  assert.equal(gs2.ended, true, "ann's End ends bob's game");
+  assert.equal(w.relayA.size + w.relayB.size, 0);
+  w.stop();
+  // 8. Bob's End ends ann's game and ann's binding at once.
+  w = run("mancala", { seed: 2 });
+  w.guest.session.end();
+  w.clock.advance(1500);
+  assert.equal(w.host.session.ended, true);
+  assert.equal(w.relayA.size + w.relayB.size, 0);
+  w.stop();
+});
+
+test("app.js: the games confirm, the game in the strip, and a games card binds on Send like the others", () => {
+  const ask = fn("askJoinSync");
+  assert.match(ask, /live\.app === FcSync\.GAME_APP \? FcSync\.gameJoinText\(live\.card\.data\.game, chatTitle\(chatId\)\)/);
+  assert.ok(ask.indexOf("gameJoinText") < ask.indexOf("join.onclick"), "asked before binding");
+  assert.match(ask, /const url = live && Fc\.cardUrl\(live\.card\)/, "the card's FreeGames route");
+  assert.match(fn("renderSyncBar"), /"End " \+ FcSync\.barLabel\(s\.app, s\.role, s\.game\)\.toLowerCase\(\)/);
+  assert.match(fn("sendComposerCard"), /FcSync\.liveCard\(card\) && id !== me\.username && !isBroadcast\(id\)\) fcSync\.bindHost\(card, id\)/);
+  assert.ok(Fc.cardUrl(S.liveCard(gameCard()).card).endsWith("/FreeGames/#/together/fourup?sync=" + SID + "&first=host"));
 });

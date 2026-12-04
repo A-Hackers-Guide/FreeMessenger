@@ -1,7 +1,8 @@
-// Live "watch together" (FreeVideo), "listen along" (FreeMusic) and live
-// location (FreeMaps, app "maps"): the messenger's half of FreeCore's fc-sync
-// sessions. See INTEGRATION.md, "Ephemeral sync: watch together / listen
-// along" and "Live location over fc-sync".
+// Live "watch together" (FreeVideo), "listen along" (FreeMusic), live
+// location (FreeMaps, app "maps") and play together (FreeGames, app "games"):
+// the messenger's half of FreeCore's fc-sync sessions. See INTEGRATION.md,
+// "Ephemeral sync: watch together / listen along", "Live location over
+// fc-sync" and "Play together over fc-sync".
 //
 // A Free app tab on this site talks to us on BroadcastChannel("fc-sync"). Once
 // the user has bound a session to a chat (sent the live card there, or tapped
@@ -10,8 +11,9 @@
 // never stored, never in history, backups or on the server), and the chat's
 // come back to the app tab. Only while that chat is the open one.
 //
-// This is the messenger's OWN copy of FreeCore's validateSync and validateLoc
-// rules (core/messenger.js); tests/fcsync.test.mjs runs both on the same vectors.
+// This is the messenger's OWN copy of FreeCore's validateSync, validateLoc and
+// validateGame rules (core/messenger.js); tests/fcsync.test.mjs runs both on
+// the same vectors.
 // No DOM and no network: the channel, the sender, the clock and storage are
 // passed in.
 import { validateCard, cleanRoute } from "./fccard.js";
@@ -41,13 +43,37 @@ export const LOC_LIMITS = Object.freeze({
   maxMs: 8 * 3600e3,     // a share lasts at most this long
   untilSlackMs: 60e3,    // `until` may be this much later than at + maxMs
 });
+// Play together (FreeGames): its own validator too (validateGame).
+export const GAME_APP = "games";
+export const GAME_IDS = Object.freeze(["fourup", "flipside", "checkers", "mancala"]);
+export const GAME_NAMES = Object.freeze({ fourup: "Four Up", flipside: "Flipside", checkers: "Checkers", mancala: "Mancala" });
+export const GAME_TYPES = Object.freeze(["hello", "join", "move", "state", "sync", "ctl", "leave"]);
+export const GAME_ACTS = Object.freeze(["resign", "rematch", "accept", "decline"]);
+export const GAME_SIDES = Object.freeze(["host", "guest"]);
+export const GAME_LIMITS = Object.freeze({
+  raw: 1024,     // characters of JSON, refused before parsing
+  round: 999,    // r: rematch number
+  moveNo: 9999,  // n: moves played so far in this round
+  mv: 48,        // a move: [0-9a-z] parts joined by "." (a column, a square, a jump path)
+  st: 640,       // a position: [0-9a-z] with "," "." ":" separators
+});
 // Every app whose sessions the relay carries (payloads, relay answers, stored bindings).
-export const RELAY_APPS = Object.freeze([...SYNC_APPS, LOC_APP]);
+export const RELAY_APPS = Object.freeze([...SYNC_APPS, LOC_APP, GAME_APP]);
 const FROM_RE = /^[A-Za-z0-9_-]{8,32}$/;
 const ITEM_RE = /^[A-Za-z0-9\-._~!$&'()*+,;=:@%/]{1,200}$/;
 const COMMON_KEYS = ["v", "type", "sid", "app", "from", "seq", "at", "host"];
 const TYPE_KEYS = { hello: ["item", "route"], join: [], leave: [], state: ["t", "playing", "rate", "track"] };
 const LOC_TYPE_KEYS = { hello: ["until"], join: [], leave: [], loc: ["lat", "lon", "acc", "until"] };
+const GAME_MV_RE = /^[0-9a-z]{1,3}(?:\.[0-9a-z]{1,3}){0,15}$/;
+const GAME_ST_RE = /^[0-9a-z,.:]+$/;
+const GAME_HASH_RE = /^[0-9a-f]{8}$/;
+const GAME_TYPE_KEYS = {
+  hello: ["game", "first", "r", "n", "h"], join: ["game"], leave: [],
+  move: ["game", "r", "n", "mv", "h"], state: ["game", "r", "n", "st", "h", "first", "resigned"],
+  sync: ["game", "r", "n", "h"], ctl: ["game", "r", "act"],
+};
+const GAME_REQUIRED = { move: ["game", "r", "n", "mv"], state: ["game", "r", "n", "st", "h", "first"], sync: ["game", "r", "n"], ctl: ["game", "r", "act"] };
+const intIn = (v, max) => Number.isSafeInteger(v) && v >= 0 && v <= max;
 const own = (o, k) => o != null && Object.prototype.hasOwnProperty.call(o, k);
 const isPlain = (v) => v != null && typeof v === "object" && !Array.isArray(v);
 const finite = (n) => typeof n === "number" && Number.isFinite(n);
@@ -60,6 +86,9 @@ export const RELAY_LIMITS = Object.freeze({
   inPerSender: 30,        // chat -> app, per sender per chat
   inPerChat: 60,          // chat -> app, per chat
   silenceMs: 30e3,        // the app tab quiet this long (it says hello every 5 s): ended
+  // Games and live location run in tabs that are often in the background, where
+  // Chrome slows timers to about once a minute after 5 minutes: allow longer.
+  silenceBgMs: 150e3,
   firstContactMs: 10 * 60e3, // a binding the app tab has never spoken to yet (the
                           // guest still has to tap Join in the app): ended after this
   maxAgeMs: 12 * 3600e3,  // bindings are forgotten after 12 h
@@ -147,8 +176,46 @@ export function validateLoc(x, { now } = {}) {
   return m;
 }
 
-// Everything the relay carries: a watch / listen message or a live location one.
-export function validateRelayed(x, opts) { return validateSync(x, opts) || validateLoc(x, opts); }
+// validateGame(anything, { now }) -> a fresh, clean game message or null.
+// Never throws. Strict like validateSync: any other key, or a missing required
+// one, refuses it. Only the host sends "state", only a guest sends "sync".
+export function validateGame(x, { now } = {}) {
+  let raw = x;
+  if (typeof x !== "string") { try { raw = JSON.stringify(x); } catch (e) { return null; } }
+  if (typeof raw !== "string" || raw.length > GAME_LIMITS.raw) return null;
+  let o;
+  try { o = JSON.parse(raw); } catch (e) { return null; }
+  if (!isPlain(o)) return null;
+  const type = own(o, "type") ? o.type : null;
+  if (typeof type !== "string" || !GAME_TYPES.includes(type)) return null;
+  const allowed = new Set([...COMMON_KEYS, ...GAME_TYPE_KEYS[type]]);
+  for (const k of Object.keys(o)) if (!allowed.has(k)) return null;
+  for (const k of GAME_REQUIRED[type] || []) if (!own(o, k)) return null;
+  if (o.v !== SYNC_VERSION || o.app !== GAME_APP) return null;
+  if (typeof o.sid !== "string" || !SYNC_ID_RE.test(o.sid)) return null;
+  if (typeof o.from !== "string" || !FROM_RE.test(o.from)) return null;
+  if (!Number.isSafeInteger(o.seq) || o.seq < 0 || o.seq > SYNC_LIMITS.seqMax) return null;
+  if (!finite(o.at) || o.at < 1e12 || o.at > 1e14) return null;
+  if (finite(now) && Math.abs(o.at - now) > SYNC_LIMITS.skewMs) return null;
+  if (own(o, "host") && typeof o.host !== "boolean") return null;
+  const m = { v: SYNC_VERSION, type, sid: o.sid, app: GAME_APP, from: o.from, seq: o.seq, at: o.at, host: o.host === true };
+  if (type === "state" && !m.host) return null; // only the host sends a full position
+  if (type === "sync" && m.host) return null;   // ...and only the guest asks for one
+  if (own(o, "game")) { if (typeof o.game !== "string" || !GAME_IDS.includes(o.game)) return null; m.game = o.game; }
+  if (own(o, "r")) { if (!intIn(o.r, GAME_LIMITS.round)) return null; m.r = o.r; }
+  if (own(o, "n")) { if (!intIn(o.n, GAME_LIMITS.moveNo)) return null; m.n = o.n; }
+  if (own(o, "h")) { if (typeof o.h !== "string" || !GAME_HASH_RE.test(o.h)) return null; m.h = o.h; }
+  if (own(o, "first")) { if (typeof o.first !== "string" || !GAME_SIDES.includes(o.first)) return null; m.first = o.first; }
+  if (own(o, "mv")) { if (typeof o.mv !== "string" || o.mv.length > GAME_LIMITS.mv || !GAME_MV_RE.test(o.mv)) return null; m.mv = o.mv; }
+  if (own(o, "st")) { if (typeof o.st !== "string" || o.st.length > GAME_LIMITS.st || !GAME_ST_RE.test(o.st)) return null; m.st = o.st; }
+  if (own(o, "resigned")) { if (typeof o.resigned !== "string" || !GAME_SIDES.includes(o.resigned)) return null; m.resigned = o.resigned; }
+  if (own(o, "act")) { if (typeof o.act !== "string" || !GAME_ACTS.includes(o.act)) return null; m.act = o.act; }
+  return m;
+}
+
+// Everything the relay carries: a watch / listen message, a live location one
+// or a game one.
+export function validateRelayed(x, opts) { return validateSync(x, opts) || validateLoc(x, opts) || validateGame(x, opts); }
 
 // Our own local-only answer, { v: 1, type: "relay", sid, app, status } (also
 // how we read another messenger tab's).
@@ -164,19 +231,35 @@ export function validateRelay(x) {
 // A live card (step 1): a valid card from FreeVideo or FreeMusic whose
 // data.sync is a session id -> { sid, app, card }; or FreeMaps' "Live
 // location" card (kind "location", data.until in the next 8 h 10 min)
-// -> { sid, app: "maps", card, until }. Anything else -> null.
+// -> { sid, app: "maps", card, until }; or FreeGames' "Play <game> with me"
+// card (kind "play", data.game one of GAME_IDS, data.first "host" | "guest")
+// -> { sid, app: "games", card }. Anything else -> null.
 export function liveCard(x, { now = Date.now() } = {}) {
   const c = isPlain(x) ? validateCard(x) : null;
   if (!c || !RELAY_APPS.includes(c.app) || !c.data || typeof c.data.sync !== "string" || !SYNC_ID_RE.test(c.data.sync)) return null;
+  if (c.app === GAME_APP) {
+    if (c.kind !== "play" || !GAME_IDS.includes(c.data.game) || !GAME_SIDES.includes(c.data.first)) return null;
+    return { sid: c.data.sync, app: GAME_APP, card: c };
+  }
   if (c.app !== LOC_APP) return { sid: c.data.sync, app: c.app, card: c };
   const until = c.data.until;
   if (c.kind !== "location" || !finite(until) || !finite(now) || until <= now || until > now + LOC_LIMITS.maxMs + SYNC_LIMITS.skewMs) return null;
   return { sid: c.data.sync, app: LOC_APP, card: c, until };
 }
-export const joinLabel = (app) => (app === LOC_APP ? "See live location" : app === "music" ? "Listen along" : "Watch together");
-export const barLabel = (app, role) => (app === LOC_APP ? (role === "guest" ? "Seeing live location" : "Sharing live location")
-  : app === "music" ? "Listening along" : "Watching together");
-export const syncIcon = (app) => (app === LOC_APP ? "📍 " : app === "music" ? "🎧 " : "🍿 ");
+export const joinLabel = (app) => (app === GAME_APP ? "Play" : app === LOC_APP ? "See live location" : app === "music" ? "Listen along" : "Watch together");
+// The game's display name ("Four Up"), or "" for anything else.
+export const gameName = (game) => (typeof game === "string" && GAME_IDS.includes(game) ? GAME_NAMES[game] : "");
+// barLabel(app, role, game): game only for app "games".
+export function barLabel(app, role, game) {
+  if (app === GAME_APP) { const g = gameName(game); return g ? "Playing " + g + (role === "host" ? " (host)" : "") : "Playing"; }
+  return app === LOC_APP ? (role === "guest" ? "Seeing live location" : "Sharing live location")
+    : app === "music" ? "Listening along" : "Watching together";
+}
+export const syncIcon = (app) => (app === GAME_APP ? "🎲 " : app === LOC_APP ? "📍 " : app === "music" ? "🎧 " : "🍿 ");
+// The question Play asks before a game binds (INTEGRATION.md, play together).
+export function gameJoinText(game, name) {
+  return "Play " + (gameName(game) || "a game") + " with " + name + "? While this chat is open, FreeMessenger passes your moves between your FreeGames and theirs.";
+}
 // ‹until, local time›: "14:30", or "Sat 01:15" when it isn't today.
 export function untilClock(until, now = Date.now()) {
   const d = new Date(until);
@@ -251,7 +334,10 @@ export function syncRelay({ channel = null, send, openChat, chatOk = () => true,
         const chat = pack.chat(b.chat);
         const hostMember = b.role === "guest" ? pack.member(b.chat, b.hostMember) : undefined;
         if (typeof chat !== "string" || !chat || (b.role === "guest" && (typeof hostMember !== "string" || !hostMember))) continue;
-        list.push({ sid: b.sid, app: b.app, chat, role: b.role, hostMember, since: b.since, until: b.until || undefined });
+        // A game's locked opponent, packed like hostMember (no username).
+        const guestMember = b.guestMember ? pack.member(b.chat, b.guestMember) : undefined;
+        if (b.guestMember && (typeof guestMember !== "string" || !guestMember)) continue;
+        list.push({ sid: b.sid, app: b.app, chat, role: b.role, hostMember, guestMember, game: b.game || undefined, since: b.since, until: b.until || undefined });
       }
       if (list.length) storage.setItem(STORE_KEY, JSON.stringify(list)); else storage.removeItem(STORE_KEY);
     } catch (e) {}
@@ -269,19 +355,28 @@ export function syncRelay({ channel = null, send, openChat, chatOk = () => true,
       if (!finite(x.since) || x.since > t + 60e3 || t - x.since > RELAY_LIMITS.maxAgeMs) continue;
       // A live location ends at its `until`: one that has passed isn't restored.
       if (x.app === LOC_APP && (!finite(x.until) || x.until <= t || x.until > t + LOC_LIMITS.maxMs + SYNC_LIMITS.skewMs)) continue;
-      let chat = null, host = "";
+      // A game names its game; only the host's side can have a locked opponent.
+      if (x.app === GAME_APP && !GAME_IDS.includes(x.game)) continue;
+      const locked = x.app === GAME_APP && x.role === "host" && x.guestMember !== undefined;
+      if (locked && (typeof x.guestMember !== "string" || !x.guestMember || x.guestMember.length > 80)) continue;
+      let chat = null, host = "", guest = "";
       try {
         chat = pack.unchat(x.chat);
         if (x.role === "guest") host = pack.unmember(chat, x.hostMember);
+        if (locked) guest = pack.unmember(chat, x.guestMember);
       } catch (e) { chat = null; }
       if (typeof chat !== "string" || !chat || (x.role === "guest" && (typeof host !== "string" || !host)) || !ok(chat)) continue;
-      bindings.set(x.sid, newBinding(x.sid, x.app, chat, x.role, host, x.since, x.app === LOC_APP ? x.until : 0));
+      if (locked && (typeof guest !== "string" || !guest)) continue;
+      const b = newBinding(x.sid, x.app, chat, x.role, host, x.since, x.app === LOC_APP ? x.until : 0, x.app === GAME_APP ? x.game : "");
+      b.guestMember = guest;
+      bindings.set(x.sid, b);
     }
     save();
   }
-  function newBinding(sid, app, chat, role, hostMember, since = now(), until = 0) {
+  function newBinding(sid, app, chat, role, hostMember, since = now(), until = 0, game = "") {
     const t = now();
-    return { sid, app, chat, role, hostMember: role === "guest" ? hostMember : "", since, until, heard: false, quietSince: t, lastApp: 0,
+    // guestMember (games, host's side): the one chat member whose game messages go through.
+    return { sid, app, chat, role, hostMember: role === "guest" ? hostMember : "", guestMember: "", game, since, until, heard: false, quietSince: t, lastApp: 0,
       appFrom: "", appSeq: -1, posted: "", out: windowLimiter(RELAY_LIMITS.outPerSec, 1000, now), queued: null, flush: 0 };
   }
 
@@ -291,12 +386,12 @@ export function syncRelay({ channel = null, send, openChat, chatOk = () => true,
     if (role === "guest" && (typeof hostMember !== "string" || !hostMember)) return null;
     const old = bindings.get(lc.sid);
     if (old) drop(old);
-    const b = newBinding(lc.sid, lc.app, chat, role, hostMember, now(), lc.app === LOC_APP ? lc.until : 0);
+    const b = newBinding(lc.sid, lc.app, chat, role, hostMember, now(), lc.app === LOC_APP ? lc.until : 0, lc.app === GAME_APP ? lc.card.data.game : "");
     bindings.set(b.sid, b);
     save();
     tell(b, statusOf(b));
     changed();
-    return { sid: b.sid, app: b.app, chat: b.chat, role: b.role, ...(b.until ? { until: b.until } : {}) };
+    return { sid: b.sid, app: b.app, chat: b.chat, role: b.role, ...(b.until ? { until: b.until } : {}), ...(b.game ? { game: b.game } : {}) };
   }
   function drop(b) {
     if (b.flush) { clearT(b.flush); b.flush = 0; }
@@ -325,7 +420,8 @@ export function syncRelay({ channel = null, send, openChat, chatOk = () => true,
   }
   function outgoing(b, m) {
     if (m.type !== "state" && m.type !== "loc") {
-      // hello / join / leave are rare and needed: counted, never refused.
+      // hello / join / leave (and a game's move / sync / ctl: each one an
+      // event, none replaces another) are needed: counted, never refused.
       b.out.take();
       toChat(b, m);
       return;
@@ -396,8 +492,17 @@ export function syncRelay({ channel = null, send, openChat, chatOk = () => true,
     const m = validateRelayed(p.m, { now: now() });
     if (!m || m.sid !== p.sid || m.app !== p.app) return false;
     if (m.host && (b.role !== "guest" || sender !== b.hostMember)) return false;
+    if (m.app === GAME_APP && !m.host) {
+      // Two players: a guest hears only the host; the host only the first
+      // member who spoke in this game (a leave doesn't count) from then on.
+      if (b.role !== "host") return false;
+      if (!b.guestMember && m.type !== "leave") { b.guestMember = sender; save(); }
+      if (sender !== b.guestMember) return false;
+    }
     post(m);
-    if (b.role === "guest" && m.host && m.type === "leave") end(b.sid);
+    // The host's leave ends a guest's session; in a game the opponent's leave
+    // (their End) ends the host's too: there is nobody else to play.
+    if (m.type === "leave" && (b.role === "guest" ? m.host : m.app === GAME_APP)) end(b.sid);
     return true;
   }
 
@@ -419,7 +524,7 @@ export function syncRelay({ channel = null, send, openChat, chatOk = () => true,
       if (!ok(b.chat)) end(b.sid);
       else if (t - b.since > RELAY_LIMITS.maxAgeMs) end(b.sid);
       else if (b.app === LOC_APP && !(t < b.until)) end(b.sid);
-      else if (b.heard ? t - b.lastApp > RELAY_LIMITS.silenceMs : t - b.quietSince > RELAY_LIMITS.firstContactMs) end(b.sid);
+      else if (b.heard ? t - b.lastApp > (b.app === GAME_APP || b.app === LOC_APP ? RELAY_LIMITS.silenceBgMs : RELAY_LIMITS.silenceMs) : t - b.quietSince > RELAY_LIMITS.firstContactMs) end(b.sid);
     }
   }
 
@@ -437,8 +542,12 @@ export function syncRelay({ channel = null, send, openChat, chatOk = () => true,
     fromApp, fromChat, chatChanged, tick, end,
     endChat(chat) { let n = 0; for (const b of [...bindings.values()]) if (b.chat === chat && end(b.sid)) n++; return n; },
     endAll(opts) { for (const b of [...bindings.values()]) end(b.sid, opts); try { storage && storage.removeItem(STORE_KEY); } catch (e) {} },
-    bound: (sid) => { const b = bindings.get(sid); return b ? { sid: b.sid, app: b.app, chat: b.chat, role: b.role, hostMember: b.hostMember, ...(b.until ? { until: b.until } : {}) } : null; },
-    forChat: (chat) => [...bindings.values()].filter((b) => b.chat === chat).map((b) => ({ sid: b.sid, app: b.app, role: b.role })),
+    bound: (sid) => {
+      const b = bindings.get(sid);
+      return b ? { sid: b.sid, app: b.app, chat: b.chat, role: b.role, hostMember: b.hostMember, ...(b.until ? { until: b.until } : {}),
+        ...(b.game ? { game: b.game } : {}), ...(b.guestMember ? { guestMember: b.guestMember } : {}) } : null;
+    },
+    forChat: (chat) => [...bindings.values()].filter((b) => b.chat === chat).map((b) => ({ sid: b.sid, app: b.app, role: b.role, ...(b.game ? { game: b.game } : {}) })),
     get size() { return bindings.size; },
   };
 }

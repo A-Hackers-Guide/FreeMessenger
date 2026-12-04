@@ -4448,12 +4448,12 @@ function renderSyncBar() {
     row.className = "fc-sync-row";
     const t = document.createElement("span");
     t.className = "grow";
-    t.textContent = FcSync.syncIcon(s.app) + FcSync.barLabel(s.app, s.role);
+    t.textContent = FcSync.syncIcon(s.app) + FcSync.barLabel(s.app, s.role, s.game);
     const end = document.createElement("button");
     end.type = "button";
     end.className = "link";
     end.textContent = "End";
-    end.setAttribute("aria-label", "End " + FcSync.barLabel(s.app, s.role).toLowerCase());
+    end.setAttribute("aria-label", "End " + FcSync.barLabel(s.app, s.role, s.game).toLowerCase());
     end.onclick = (e) => { e.stopPropagation(); fcSync.end(s.sid, { tellChat: true }); };
     row.append(t, end);
     bar.appendChild(row);
@@ -4478,6 +4478,7 @@ function askJoinSync(chatId, card, hostMember) {
   const p = document.createElement("p");
   p.dir = "auto";
   p.textContent = live.app === FcSync.LOC_APP ? FcSync.locJoinText(chatTitle(chatId), live.until)
+    : live.app === FcSync.GAME_APP ? FcSync.gameJoinText(live.card.data.game, chatTitle(chatId))
     : (music ? "Listen along with " : "Watch together with ") + chatTitle(chatId) + "? While this chat is open, FreeMessenger passes play, pause, seeking and speed between your " + appName + " and theirs. Nothing else is shared.";
   const row = document.createElement("div");
   row.className = "row";

@@ -73,6 +73,7 @@ Behaviour:
 | FreeVideo watch together, live over the chat | phase 3: ephemeral `fc-sync` (below) |
 | FreeMusic listen along (synced) | phase 3: same channel as watch together |
 | FreeMaps live location | ephemeral `fc-sync` with `app: "maps"` and a `loc` message type: "Live location over fc-sync" below (opt-in, per chat, time-limited) |
+| FreeGames play together, live in a chat (Four Up, Flipside, Checkers, Mancala) | ephemeral `fc-sync` with `app: "games"` and `move` / `state` / `sync` / `ctl` message types: "Play together over fc-sync" below (opt-in, per chat, two players) |
 
 ### Ephemeral sync: watch together / listen along (phase 3, `fc-sync`)
 
@@ -245,6 +246,87 @@ isolated browser contexts, a 0–500 ms "chat" delay): the viewer's marker
 followed the sharer, Stop, expiry and closing the sharer's tab each ended both
 sides, and the viewer never sent a position.
 
+### Play together over fc-sync (FreeGames, `app: "games"`)
+
+Done on both sides (2026-12-04). FreeCore: `startGameSync` / `joinGameSync` /
+`resumeGameSync` / `validateGame` / `validateRelayed` in
+`FreeCore/core/messenger.js`, the rules and `Match` in
+`FreeCore/FreeGames/lib/together.js`; see `FreeCore/core/README.md`, "Messenger
+integration", section 7. Same relay as above: same channel, same `hello` /
+`join` / `leave`, same `relay` answers and statuses, same `{ kind: "fc-sync",
+app, sid, m }` payload. Watch together, listen along and live location are
+unchanged.
+
+**Messages** (`validateGame(x, { now })` in `fcsync.js`, a copy of FreeCore's:
+strict, never throws, a fresh object; `tests/fcsync.test.mjs` runs both on
+FreeCore's hostile vectors and a 20,000-case fuzz):
+
+| Field | Rule |
+|---|---|
+| `v`, `sid`, `from`, `seq`, `at`, `host` | as for watch together |
+| `app` | exactly `"games"` |
+| `type` | `hello`, `join`, `move`, `state`, `sync`, `ctl`, `leave` |
+| `game` | one of `GAME_IDS` (`fourup`, `flipside`, `checkers`, `mancala`); required in `move` / `state` / `sync` / `ctl`, optional in `hello` / `join` |
+| `r` | round (rematch number), integer 0–999; required in `move` / `state` / `sync` / `ctl` |
+| `n` | moves played so far in the round, integer 0–9999 |
+| `mv` | the move: 1–16 parts of `[0-9a-z]{1,3}` joined by `.`, ≤ 48 characters |
+| `h` | 8 lowercase hex: the position's hash |
+| `st` | `state` only: the whole position, `[0-9a-z,.:]`, ≤ 640 characters |
+| `first` | `"host"` or `"guest"` |
+| `resigned` | `state` only, optional: `"host"` or `"guest"` |
+| `act` | `ctl` only: `resign`, `rematch`, `accept`, `decline` |
+| who | `state` only with `host: true`; `sync` only with `host: false`; `move` / `ctl` from either |
+| size | ≤ 1 KB of JSON, refused before parsing; any other key, or a missing required one, refuses it |
+
+`validateRelayed(x) = validateSync(x) || validateLoc(x) || validateGame(x)`;
+`RELAY_APPS = ["video", "music", "maps", "games"]` (payload `app`, relay answers,
+stored bindings).
+
+**What the messenger does for games:**
+
+1. **Live card.** `liveCard(card)` accepts a valid card with `app: "games"`,
+   `kind: "play"`, `data.sync` a session id, `data.game` one of `GAME_IDS` and
+   `data.first` `"host"` or `"guest"` (FreeGames' `togetherCard`: "Play Four Up
+   with me", route `#/together/<game>?sync=<sid>&first=<side>`) and returns
+   `{ sid, app: "games", card }`. The binding keeps the game id (from
+   `card.data.game`) for the strip. No Play button on forwarded or own cards.
+2. **Binding.** The host binds on Send (also a card that came back through the
+   Apps drawer); a guest on **Play** → confirm → **Join**, which opens the card's
+   FreeGames route (FreeGames asks once more before it joins).
+3. **Two players only (the guest-member lock).** On the host's device a game
+   message without `host: true` goes to the app tab only from one chat member:
+   the first member who sends one (a `leave` doesn't count) becomes the
+   binding's `guestMember`; anyone else's game messages are dropped, whatever
+   `from` they claim. The lock is stored with the binding in `sessionStorage`
+   like `hostMember` (`=` in a one-to-one chat, else the member's index in the
+   group: never a username), so a reload of the messenger tab keeps it; a
+   stored lock that no longer resolves to a member drops the binding. On a
+   guest's device every game message without `host: true` is dropped (a guest
+   hears only the host). `host: true` only from the card's sender, as before.
+   The locked guest's `leave` (their End) also ends the host's binding: there
+   is nobody else to play.
+4. **Rate limits.** `move`, `ctl` and `sync` are events, like `hello` / `join` /
+   `leave`: counted, never refused or coalesced. Only `state` (a whole
+   position, host only) is coalesced to the newest when over 10/s. From the
+   chat, the existing ≤ 30/s per sender and ≤ 60/s per chat.
+5. **Reload and long thinks.** The game tab sends `hello` every 5 s whatever
+   happens on the board, so the silence rule (150 s for games and live location, which often run in background tabs that Chrome slows; 30 s otherwise) only fires when the tab is
+   really gone; a reload of the game tab sends no `leave` and resumes the same
+   session within seconds, so the binding stays.
+6. **Labels.** `joinLabel("games")` = **"Play"**; `syncIcon` 🎲;
+   `barLabel("games", role, game)` = **"Playing Four Up (host)"** (host) /
+   **"Playing Four Up"** (guest), **"Playing"** without a known game. Confirm:
+   *"Play ‹Game› with ‹chat name›? While this chat is open, FreeMessenger passes
+   your moves between your FreeGames and theirs."* [Cancel] [Join]. Game names:
+   Four Up, Flipside, Checkers, Mancala.
+
+Tests (`tests/fcsync.test.mjs`, section 6): `validateGame` / `validateRelayed`
+parity with FreeCore, the card, no coalescing of moves, the lock (also across
+a reload), and FreeCore's real game sessions with FreeGames' `Match` through two
+of these relays in a group: all four games to the end, a third member unable to
+move for either player, resign / rematch, a long think, a reload of the game tab
+and of the messenger tab, and End from either side.
+
 ## 3. Presence bridge (what FreeCore may see)
 
 Publish **only** this, to `localStorage["fc-messenger-bridge"]` and
@@ -377,3 +459,5 @@ when FreeCore sits next to this repo; skips only those parity tests otherwise).
   FreeCore side and reuses this relay with `app: "maps"` and a `loc` message
   type. The messenger changes it needs are listed in "Live location over
   fc-sync" (section 2); not done yet on this side.
+- Done (messenger, 2026-12-04): FreeGames play together (`app: "games"`) on the
+  same relay: "Play together over fc-sync" (section 2).
