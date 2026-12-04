@@ -345,6 +345,40 @@ function endAdminSession(sid) {
   return v;
 }
 
+// ---------- admin changes that must not happen twice ----------
+//
+// The panel gives every change a random request id (reqId) and, when the
+// answer is lost on the way back, sends the very same request again (any way:
+// the app's connection, sealed HTTPS, a backup relay). The first one is done;
+// a repeat gets the stored answer and changes nothing. Remembered per account,
+// in memory, for 10 minutes (at most 500). Requests without an id (older
+// panels) are done as always.
+const ONCE_MS = 10 * 60e3;
+const ONCE_MAX = 500;
+const ONCE_ID = /^[A-Za-z0-9_-]{16,64}$/;
+const ONCE_FLAG = { reqIds: 1 }; // tells the panel that repeating a change with its id is safe here
+const ONCE_READS = new Set(["whoami", "overview", "messages", "recent", "search", "file", "proxy-log", "security", "reports", "settings", "announcements", "pc"]);
+const onceDone = new Map(); // username + "\n" + reqId -> { at, action, p: promise of the answer, device }
+const onceRunning = new WeakSet(); // requests being done now (already went through the check)
+
+function onceKey(a, msg) {
+  return typeof msg.reqId === "string" && ONCE_ID.test(msg.reqId) ? a.username + "\n" + msg.reqId : null;
+}
+function onceSweep() {
+  const t = Date.now();
+  for (const [k, v] of onceDone) { if (t - v.at > ONCE_MS) onceDone.delete(k); else break; }
+  while (onceDone.size > ONCE_MAX) onceDone.delete(onceDone.keys().next().value);
+}
+function onceRemember(k, action, p, device) {
+  onceSweep();
+  onceDone.set(k, { at: Date.now(), action, p, device });
+}
+// restart-relay ends this process, so its id is kept on disk until the restart is over.
+for (const [k, v] of Object.entries(kvGet("onceRestart", {}))) {
+  if (Date.now() - v.at < ONCE_MS) onceDone.set(k, { at: v.at, action: "restart-relay", p: Promise.resolve({ ok: true }) });
+}
+kvSet("onceRestart", {});
+
 function addDevice(dev, name) {
   if (!dev || typeof dev.id !== "string" || !/^[0-9a-f]{32}$/.test(dev.id) || !S.isPublicJwk(dev.pub)) return false;
   const list = trustedDevices().filter((d) => d.id !== dev.id);
@@ -792,14 +826,14 @@ async function op(a, type, msg, sess) {
     // A browser this person had approved: it signs this connection's challenge.
     if (msg.action === "device-unlock") {
       const d = trustedDevices().find((x) => x.id === msg.deviceId && (x.by === a.username || (!x.by && superUser)));
-      if (!d || deviceBanned(msg.deviceId) || !sess.nonce || !(await S.verify(d.pub, msg.sig, "fm-admin-device:" + sess.nonce))) return { error: "This browser isn't approved.", needApproval: true };
+      if (!d || deviceBanned(msg.deviceId) || !sess.nonce || !(await S.verify(d.pub, msg.sig, "fm-admin-device:" + sess.nonce))) return { error: "This browser isn't approved.", needApproval: true, ...ONCE_FLAG };
       sess.unlockedUntil = Date.now() + UNLOCK_MS;
       sess.trusted = d.id;
       if (!adminSessions.has(sess.sid)) {
         registerAdmin(sess, a.username, "opened");
         event(`Admin panel opened: @${a.username}, ${d.name}, ${sess.ip || "?"}`);
       }
-      return { ok: true, super: superUser };
+      return { ok: true, super: superUser, ...ONCE_FLAG };
     }
     // A new browser asks to be approved.
     if (msg.action === "request") {
@@ -810,7 +844,7 @@ async function op(a, type, msg, sess) {
       if (!ownerHasBrowser) {
         if (!superUser) return { error: "The owner hasn't set up the admin panel yet." };
         makeSetupCode();
-        return { needSetup: true };
+        return { needSetup: true, ...ONCE_FLAG };
       }
       sweepRequests();
       for (const r of accessRequests.values()) if (r.device.id === dev.id && r.status === "pending") return { pending: true, rid: r.rid };
@@ -829,10 +863,27 @@ async function op(a, type, msg, sess) {
     // The very first browser, before any is approved: the setup code from the PC.
     if (msg.action === "unlock") {
       if (!superUser) return { error: "Only the owner can do that." };
+      // The same setup again (its answer was lost): the code is used up, but the
+      // browser it added is unlocked on this connection too.
+      const k = onceKey(a, msg);
+      if (k) onceSweep();
+      const hit = k && onceDone.get(k);
+      if (hit) {
+        if (hit.action !== "unlock") return { error: "That request id was already used for something else." };
+        const r = await hit.p;
+        const dev = r.ok && msg.device && msg.device.id === hit.device && trustedDevices().find((x) => x.id === hit.device && x.by === a.username);
+        if (dev && !deviceBanned(dev.id)) {
+          sess.unlockedUntil = Date.now() + UNLOCK_MS;
+          sess.trusted = dev.id;
+          if (!adminSessions.has(sess.sid)) registerAdmin(sess, a.username, "first setup");
+        }
+        return { ...r, repeated: true };
+      }
       if (Date.now() < unlockFailures.until) return { error: "Too many wrong codes. Try again later." };
       if (!checkSetupCode(msg.code)) {
         if (++unlockFailures.n >= 5) { unlockFailures.until = Date.now() + 15 * 60e3; unlockFailures.n = 0; }
         event(`Wrong admin setup code from ${sess.ip || "?"}`);
+        if (k) onceRemember(k, "unlock", Promise.resolve({ error: "Wrong code." }));
         return { error: "Wrong code." };
       }
       if (!msg.device || !addDevice(msg.device, a.username)) return { error: "This browser can't keep a device key." };
@@ -840,18 +891,33 @@ async function op(a, type, msg, sess) {
       sess.trusted = msg.device.id;
       registerAdmin(sess, a.username, "first setup");
       event(`Admin panel set up on ${msg.device.name || "a browser"} from ${sess.ip || "?"}`);
-      return { ok: true, super: superUser };
+      const done = { ok: true, super: superUser, ...ONCE_FLAG };
+      if (k) onceRemember(k, "unlock", Promise.resolve(done), msg.device.id);
+      return done;
     }
     if (sess && sess.sid && !adminSessions.has(sess.sid)) { sess.unlockedUntil = 0; sess.trusted = null; }
-    if (!sess || !(sess.unlockedUntil > Date.now())) return { error: "This browser needs approval.", needApproval: true };
+    if (!sess || !(sess.unlockedUntil > Date.now())) return { error: "This browser needs approval.", needApproval: true, ...ONCE_FLAG };
     const mine = adminSessions.get(sess.sid);
     if (mine) { mine.last = Date.now(); mine.lastAction = String(msg.action || "").slice(0, 40); }
-    if (msg.action === "whoami") return { super: superUser, user: a.username };
+    if (msg.action === "whoami") return { super: superUser, user: a.username, ...ONCE_FLAG };
+    // A change with a request id: done once, whichever way (and however often) it arrives.
+    const onceK = !onceRunning.has(msg) && !ONCE_READS.has(msg.action) ? onceKey(a, msg) : null;
+    if (onceK) {
+      onceSweep();
+      const hit = onceDone.get(onceK);
+      if (hit) return hit.action === msg.action ? { ...(await hit.p), repeated: true } : { error: "That request id was already used for something else." };
+      onceRunning.add(msg);
+      const p = op(a, "admin", msg, sess).then((r) => r || { error: "unknown op" }, (e) => ({ error: e.message }));
+      onceRemember(onceK, msg.action, p);
+      return p;
+    }
     if (!superUser && !GRANTED_ACTIONS.has(msg.action)) return { error: "Only the owner can do that." };
 
     if (msg.action === "pc") return pcStatus();
     if (msg.action === "restart-relay") {
       event(`Relay restart requested by @${a.username}`);
+      const k = onceKey(a, msg);
+      if (k) kvSet("onceRestart", Object.assign(kvGet("onceRestart", {}), { [k]: { at: Date.now() } }));
       // run.ps1 starts the relay again 5 seconds after it exits.
       setTimeout(() => process.exit(0), 800);
       return { ok: true };
@@ -1398,7 +1464,22 @@ function fwdTell(name, ev) {
     if (s.name !== name) continue;
     s.events = s.events.filter((x) => Date.now() - x.ts < 120e3).slice(-19);
     s.events.push({ ts: Date.now(), ev });
+    if (s.wake) s.wake();
   }
+}
+
+// The owner's panel on a backup relay gets no live notices, so it waits here
+// for one (an admin access request) with a held sealed request instead of
+// asking every 20 seconds. One held request per session: a newer one ends the older.
+const FWD_WAIT_MAX_MS = 25e3;
+function fwdWait(s, ms) {
+  if (s.wake) s.wake();
+  if (s.events.length) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => { clearTimeout(timer); if (s.wake === done) s.wake = null; resolve(); };
+    const timer = setTimeout(done, Math.max(0, Math.min(FWD_WAIT_MAX_MS, Number(ms) || 0)));
+    s.wake = done;
+  });
 }
 
 function fwdDrop(sess) {
@@ -1458,8 +1539,14 @@ async function fwdOp(name, raw, ip, via) {
     s.last = now;
     if (banned) { fwdSessions.delete(s.fid); return [403, { error: "This account has been banned.", fwd: "banned" }]; }
     // Admin requests only: everything else has its own way through the backup relay.
-    const r = msg.op === "admin" ? (await op(a, "admin", msg, s.sess)) || { error: "unknown op" } : { error: "unknown op" };
-    const events = s.events.filter((x) => now - x.ts < 120e3).map((x) => x.ev);
+    let r;
+    if (msg.op === "admin" && msg.action === "wait-events" && isSuper(a)) {
+      await fwdWait(s, msg.ms);
+      r = { waited: true };
+    } else {
+      r = msg.op === "admin" ? (await op(a, "admin", msg, s.sess)) || { error: "unknown op" } : { error: "unknown op" };
+    }
+    const events = s.events.filter((x) => Date.now() - x.ts < 120e3).map((x) => x.ev);
     s.events = [];
     return [200, { box: await S.fwdSeal(s.key, `s2c:${s.fid}:${seq}`, { r, events }) }];
   }

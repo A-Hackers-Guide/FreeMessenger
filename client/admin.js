@@ -340,8 +340,28 @@ async function show(name, reload) {
   else renderActivity(body);
   const note = pathNote();
   if (note) body.appendChild(note);
-  // Through a backup relay the owner gets no live notices, so check for approval requests now and then.
-  if (link.sealed && isSuperHere) loop(20000, async () => { await link.call("whoami").catch(() => {}); return true; });
+  if (link.sealed && isSuperHere) watchNotices();
+}
+
+// Through a backup relay the owner gets no live notices. A held sealed request
+// comes back as soon as an approval request is waiting (about a second), and
+// is then held again: no more requests than asking every 20 seconds, which is
+// what's done with a home server too old to hold one, or when holding fails.
+function watchNotices() {
+  let old = false;
+  const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+  loop(250, async () => {
+    if (!old) {
+      const t0 = Date.now();
+      const w = await link.waitEvents();
+      // Back at once (a notice, or another panel took over the wait): a short breather.
+      if (w === "ok") { if (Date.now() - t0 < 2000) await pause(2000); return true; }
+      if (w === "old") old = true;
+    }
+    await link.call("whoami").catch(() => {});
+    await pause(old ? 19750 : 9750);
+    return true;
+  });
 }
 
 // A failed request inside a tab: the reason, which ways were tried, and Retry.

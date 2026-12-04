@@ -22,23 +22,32 @@ async function signer() {
 
 // A stand-in home PC: the same sealed protocol as fwdOp in server.js and the
 // same admin unlock rules (a device signs its session's nonce).
-async function makePrimary({ syncKey } = {}) {
+// once: a home PC that knows request ids (says "reqIds", does a change once
+// per id and answers a repeat with the stored answer), like server.js now.
+async function makePrimary({ syncKey, once = false } = {}) {
   const account = await signer();
   const device = await signer();
+  const flag = once ? { reqIds: 1 } : {};
   const p = {
     account, device, syncKey,
-    hellos: new Map(), sessions: new Map(), log: [], forgetSessions() { this.sessions.clear(); },
+    hellos: new Map(), sessions: new Map(), log: [], msgs: [], applied: [], done: new Map(), forgetSessions() { this.sessions.clear(); },
     async admin(sess, msg) {
       p.log.push(msg.action);
+      p.msgs.push(msg);
       if (msg.action === "device-unlock") {
-        if (msg.deviceId !== "dev1" || !(await S.verify(device.pub, msg.sig, "fm-admin-device:" + sess.nonce))) return { error: "This browser isn't approved.", needApproval: true };
+        if (msg.deviceId !== "dev1" || !(await S.verify(device.pub, msg.sig, "fm-admin-device:" + sess.nonce))) return { error: "This browser isn't approved.", needApproval: true, ...flag };
         sess.unlocked = true;
-        return { ok: true, super: true };
+        return { ok: true, super: true, ...flag };
       }
       if (msg.action === "request-status") return { status: "pending", left: 1000 };
-      if (!sess.unlocked) return { error: "This browser needs approval.", needApproval: true };
-      if (msg.action === "whoami") return { super: true, user: "boss" };
-      return { ok: true, did: msg.action, big: msg.big ? "x".repeat(msg.big) : undefined };
+      if (!sess.unlocked) return { error: "This browser needs approval.", needApproval: true, ...flag };
+      if (msg.action === "whoami") return { super: true, user: "boss", ...flag };
+      if (msg.action === "wait-events") return { error: "unknown admin action" };
+      if (once && msg.reqId && p.done.has(msg.reqId)) return { ...p.done.get(msg.reqId), repeated: true };
+      p.applied.push(msg.action);
+      const r = { ok: true, did: msg.action, big: msg.big ? "x".repeat(msg.big) : undefined, code: msg.action === "invite" ? S.randomHex(4) : undefined };
+      if (once && msg.reqId) p.done.set(msg.reqId, r);
+      return r;
     },
     async fwd(body) {
       if (body.op === "hello") {
@@ -65,7 +74,10 @@ async function makePrimary({ syncKey } = {}) {
         const msg = await S.fwdUnseal(s.key, `c2s:${body.fid}:${body.seq}`, body.box);
         if (!msg) return [400, { error: "bad request", fwd: "bad" }];
         s.seen.add(body.seq);
-        const r = await p.admin(s.sess, msg);
+        // Held "anything new?" request (owner on a backup relay): only a home PC that knows it.
+        const r = once && msg.action === "wait-events"
+          ? (await new Promise((res) => setTimeout(res, (p.pendingEvents || []).length ? 0 : Math.min(msg.ms, 40))), { waited: true })
+          : await p.admin(s.sess, msg);
         const events = p.pendingEvents || [];
         p.pendingEvents = [];
         return [200, { box: await S.fwdSeal(s.key, `s2c:${body.fid}:${body.seq}`, { r, events }) }];
@@ -79,14 +91,17 @@ async function makePrimary({ syncKey } = {}) {
 // The app's own connection, to the home PC or a backup.
 function makeConn(primary, relay, { mode = "ws" } = {}) {
   const c = {
-    relay, mode, ready: true, nonce: S.randomHex(8), sess: null, ops: 0, dropNext: 0,
+    relay, mode, ready: true, nonce: S.randomHex(8), sess: null, ops: 0, dropNext: 0, loseAction: null,
     async op(type, msg) {
       c.ops++;
       if (!c.ready) return { error: "offline" };
       if (c.dropNext) { c.dropNext--; c.ready = false; return { error: "offline" }; }
       if (relay !== "https://home.example") return { error: "That works only while the home server is on." };
       if (!c.sess || c.sess.nonce !== c.nonce) c.sess = { nonce: c.nonce, unlocked: false };
-      return primary.admin(c.sess, msg);
+      const r = await primary.admin(c.sess, msg);
+      // Done at home, then the connection drops before the answer gets back.
+      if (c.loseAction && msg.action === c.loseAction) { c.loseAction = null; c.ready = false; return { error: "offline" }; }
+      return r;
     },
     reconnect() { c.ready = true; c.nonce = S.randomHex(8); },
   };
@@ -511,4 +526,148 @@ test("a dropout that lasts: the failure comes after the short wait, not never", 
   const t0 = Date.now();
   await assert.rejects(link.call("revoke-admin", { user: "bob" }), (e) => e.offline && /right now.$/.test(e.message));
   assert.ok(Date.now() - t0 < 2000);
+});
+
+// ---------- request ids: a change whose answer was lost is sent again, done once ----------
+
+test("every change carries a fresh random request id; reads and the unlock steps don't", async () => {
+  const { newRequestId } = await import("../admin-link.js");
+  const ids = new Set(Array.from({ length: 200 }, () => newRequestId()));
+  assert.equal(ids.size, 200);
+  for (const id of ids) assert.match(id, /^[A-Za-z0-9_-]{22}$/);
+  const primary = await makePrimary({ once: true });
+  const link = makeLink(primary, makeNet(primary), makeConn(primary, "https://home.example"));
+  await link.call("overview");
+  await link.call("freeze", { user: "x", on: true });
+  await link.call("announce", { text: "a" });
+  const by = (a) => primary.msgs.filter((m) => m.action === a);
+  assert.equal(by("overview")[0].reqId, undefined);
+  assert.equal(by("device-unlock")[0].reqId, undefined);
+  assert.match(by("freeze")[0].reqId, /^[A-Za-z0-9_-]{22}$/);
+  assert.notEqual(by("freeze")[0].reqId, by("announce")[0].reqId);
+  assert.ok(link.repeatSafe, "the home PC said it knows request ids");
+});
+
+test("an announcement's answer lost on the app's connection: sent again sealed with the same id, done once", async () => {
+  const primary = await makePrimary({ once: true });
+  const conn = makeConn(primary, "https://home.example");
+  const link = makeLink(primary, makeNet(primary), conn, { waitDirectMs: 50 });
+  await link.call("overview");
+  conn.loseAction = "announce";
+  const r = await link.call("announce", { text: "hi" });
+  assert.equal(r.did, "announce");
+  assert.equal(r.repeated, true, "the stored answer");
+  assert.equal(link.path, "home server over HTTPS");
+  assert.deepEqual(primary.applied.filter((a) => a === "announce"), ["announce"], "done exactly once");
+  const sent = primary.msgs.filter((m) => m.action === "announce");
+  assert.equal(sent.length, 2);
+  assert.equal(sent[0].reqId, sent[1].reqId, "the same request id both times");
+});
+
+test("answers lost on every way for a while: the invite is retried with its id until one gets back, one invite, its code", async () => {
+  const primary = await makePrimary({ once: true });
+  const inner = makeNet(primary);
+  let lose = true;
+  const net = { calls: [], request: async (url, body, timeout) => {
+    const r = await inner.request(url, body, timeout);
+    if (lose && body.op === "call") throw new Error("network"); // done at home, answer lost
+    return r;
+  } };
+  const link = makeLink(primary, net, null, { waitDirectMs: 20, oneShotMs: 5000, sleep: (ms) => new Promise((r) => setTimeout(r, Math.min(ms, 100))) });
+  // The first answers (unlock, account list) say request ids are known here.
+  lose = false;
+  await link.call("overview");
+  lose = true;
+  setTimeout(() => (lose = false), 400);
+  const r = await link.call("invite", { uses: 1, note: "" });
+  assert.equal(r.did, "invite");
+  assert.equal(primary.applied.filter((a) => a === "invite").length, 1, "one invite");
+  const sent = primary.msgs.filter((m) => m.action === "invite");
+  assert.ok(sent.length >= 2, "sent again: " + sent.length);
+  assert.equal(new Set(sent.map((m) => m.reqId)).size, 1);
+  assert.equal(r.code, primary.done.get(sent[0].reqId).code, "the code of the one invite that was made");
+});
+
+test("no answer within the bound: a clear result, and doing it again reuses the id (the stored answer, no second effect)", async () => {
+  const primary = await makePrimary({ once: true });
+  const inner = makeNet(primary);
+  let lose = false;
+  const net = { calls: [], request: async (url, body, timeout) => {
+    const r = await inner.request(url, body, timeout);
+    if (lose && body.op === "call") throw new Error("network");
+    return r;
+  } };
+  const link = makeLink(primary, net, null, { waitDirectMs: 20, oneShotMs: 300, sleep: (ms) => new Promise((r) => setTimeout(r, Math.min(ms, 50))) });
+  await link.call("overview");
+  lose = true;
+  const t0 = Date.now();
+  await assert.rejects(link.call("announce", { text: "hello" }), (e) => e.dropped && e.again && /won't do it twice/.test(e.message) && /within 10 minutes/.test(e.message));
+  assert.ok(Date.now() - t0 < 3000, "bounded: " + (Date.now() - t0) + " ms");
+  assert.equal(primary.applied.filter((a) => a === "announce").length, 1, "it did happen, once");
+  lose = false;
+  const r = await link.call("announce", { text: "hello" });
+  assert.equal(r.repeated, true, "pressed again: the stored answer says it happened");
+  assert.equal(primary.applied.filter((a) => a === "announce").length, 1, "still once");
+  // Confirmed now, so the same text again is a new announcement.
+  await link.call("announce", { text: "hello" });
+  assert.equal(primary.applied.filter((a) => a === "announce").length, 2);
+  // A different one never borrows the unconfirmed id.
+  const ids = primary.msgs.filter((m) => m.action === "announce").map((m) => m.reqId);
+  assert.notEqual(ids.at(-1), ids[0]);
+});
+
+test("an older home server (no request ids): a change that may have happened is still never sent twice", async () => {
+  const primary = await makePrimary();
+  const conn = makeConn(primary, "https://home.example");
+  const link = makeLink(primary, makeNet(primary), conn, { waitDirectMs: 50 });
+  await link.call("overview");
+  assert.equal(link.repeatSafe, false);
+  conn.loseAction = "invite";
+  await assert.rejects(link.call("invite", { uses: 1 }), (e) => e.dropped && !e.again && /may or may not have happened/.test(e.message));
+  assert.equal(primary.msgs.filter((m) => m.action === "invite").length, 1, "sent once, not again");
+  assert.ok(primary.msgs.find((m) => m.action === "invite").reqId, "the id is sent anyway; an old home server ignores it");
+});
+
+test("owner on a backup relay: a held request brings approval requests at once; an older home server says so", async () => {
+  const seen = [];
+  const primary = await makePrimary({ once: true });
+  const link = makeLink(primary, makeNet(primary, { blocked: ["home.example"] }), null, { onEvent: (ev) => seen.push(ev), waitDirectMs: 20 });
+  assert.equal(await link.waitEvents(1000), "failed", "no sealed session yet");
+  await link.call("overview");
+  primary.pendingEvents = [{ type: "admin-request", rid: "r9", user: "boss" }];
+  assert.equal(await link.waitEvents(1000), "ok");
+  assert.deepEqual(seen.map((e) => e.rid), ["r9"]);
+  const old = await makePrimary();
+  const link2 = makeLink(old, makeNet(old, { blocked: ["home.example"] }), null, { waitDirectMs: 20 });
+  await link2.call("overview");
+  assert.equal(await link2.waitEvents(1000), "old");
+});
+
+test("the browser sent a sealed request again by itself after its answer was lost ('already seen'): counted as maybe done", async () => {
+  // Chromium re-sends a request whose kept-alive connection closed before the answer:
+  // the home PC refuses the copy as a replay, but the first one was done.
+  const run = async (once) => {
+    const primary = await makePrimary({ once });
+    const inner = makeNet(primary, { blocked: ["home.example"] });
+    let armed = false;
+    const net = { calls: [], request: async (url, body, timeout) => {
+      if (armed && body.op === "call") {
+        armed = false;
+        await inner.request(url, body, timeout);    // done at home, answer lost
+        return inner.request(url, body, timeout);   // the browser's own copy: "replayed request"
+      }
+      return inner.request(url, body, timeout);
+    } };
+    const link = makeLink(primary, net, null, { waitDirectMs: 20, oneShotMs: 3000, sleep: (ms) => new Promise((r) => setTimeout(r, Math.min(ms, 50))) });
+    await link.call("overview");
+    armed = true;
+    return { primary, result: await link.call("announce", { text: "hi" }).then((r) => r, (e) => e) };
+  };
+  const old = await run(false);
+  assert.ok(old.result.dropped && /may or may not have happened/.test(old.result.message), "an older home server: not sent again");
+  assert.equal(old.primary.applied.filter((a) => a === "announce").length, 1);
+  const now = await run(true);
+  assert.equal(now.result.did, "announce");
+  assert.equal(now.result.repeated, true);
+  assert.equal(now.primary.applied.filter((a) => a === "announce").length, 1, "done once");
 });

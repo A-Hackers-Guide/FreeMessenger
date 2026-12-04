@@ -14,8 +14,13 @@
 // It also keeps the admin session alive: after a reconnect the home PC sees a
 // new connection, so an approved browser signs the new connection's nonce
 // with its device key again by itself and the request is tried once more.
-// Requests that change something and might already have happened (an
-// announcement, an invite) are never sent twice.
+//
+// Every change carries a random request id (reqId). When the answer to one is
+// lost on the way back, the very same request (same id) is sent again, any
+// way that works, for a while: the home PC does it once and answers a repeat
+// with the stored answer. Home PCs from before request ids don't say they
+// know them ("reqIds" in their answers), so there a change that may already
+// have happened (an announcement, an invite) is never sent twice.
 //
 // Everything it needs is passed in, so tests can drive it without a browser.
 
@@ -34,6 +39,25 @@ const READ_GIVE_UP_MS = 25e3; // a read: once every sealed way failed, the app's
 const TRANSIENT = /^(offline|timeout|session|network|relay \d+)$/i;
 const WRONG_RELAY = /only while the home server is on/i;
 const BAD_FOR_MS = 60e3;
+// A change whose answer was lost: sent again with its request id for this long.
+const ONE_SHOT_MS = 45e3;
+// The same change pressed again this soon after an unconfirmed try reuses its id
+// (the home PC remembers ids for 10 minutes), so it still can't happen twice.
+const UNSURE_KEEP_MS = 9 * 60e3;
+// Reads and the unlock steps carry no request id; everything else changes something.
+const NO_ID = new Set([...READ, "device-unlock", "request", "wait-events"]);
+const WAIT_MS = 25e3;     // a held "anything new?" request (owner on a backup relay)
+
+// 16 random bytes, base64url (22 characters).
+export function newRequestId(rand) {
+  const b = new Uint8Array(16);
+  const fill = rand || (typeof crypto !== "undefined" && crypto.getRandomValues ? (a) => crypto.getRandomValues(a) : null);
+  if (fill) fill(b);
+  else for (let i = 0; i < b.length; i++) b[i] = Math.floor(Math.random() * 256); // no WebCrypto at all: still unique enough for this
+  let s = "";
+  for (const x of b) s += String.fromCharCode(x);
+  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
 
 export class AdminError extends Error {
   constructor(message, extra) {
@@ -85,6 +109,7 @@ export function createAdminLink(d) {
   const hedgeMs = d.hedgeMs === undefined ? HEDGE_MS : d.hedgeMs;
   const rideOutMs = d.rideOutMs === undefined ? RIDE_OUT_MS : d.rideOutMs;
   const giveUpMs = d.readGiveUpMs === undefined ? READ_GIVE_UP_MS : d.readGiveUpMs;
+  const oneShotMs = d.oneShotMs === undefined ? ONE_SHOT_MS : d.oneShotMs;
   const fc = d.crypto || FC;
   const offlineNow = d.offline || (() => typeof navigator !== "undefined" && navigator.onLine === false);
   const sessions = new Map(); // target url -> sealed session
@@ -96,6 +121,9 @@ export function createAdminLink(d) {
   let lastPath = null;
   let lastTries = [];
   let suspect = { conn: null, until: 0 };     // the app's connection, when it just failed to answer at all
+  let repeatSafe = false;     // the home PC said it knows request ids
+  const unsure = new Map();   // inflightKey -> { reqId, at }: changes whose answer never came
+  const heard = (r) => { if (r && r.reqIds) repeatSafe = true; return r; };
 
   // ---------- the app's own connection ----------
 
@@ -173,7 +201,10 @@ export function createAdminLink(d) {
       const kind = e && e.captive ? "captive" : offlineNow() ? "offline" : "unreachable";
       throw new AdminError("network", { kind, sent: body.op === "call" && kind !== "captive" });
     }
-    if (!r.ok) throw new AdminError((r.data && r.data.error) || "relay " + r.status, { kind: failure(r), sent: false, status: r.status });
+    // "Already seen" means this very request got there before (a browser can send a
+    // request again by itself when the connection closes before the answer).
+    const seenBefore = body.op === "call" && !!r.data && r.data.fwd === "replay";
+    if (!r.ok) throw new AdminError((r.data && r.data.error) || "relay " + r.status, { kind: failure(r), sent: seenBefore, status: r.status });
     return r.data || {};
   }
 
@@ -271,16 +302,16 @@ export function createAdminLink(d) {
 
   async function runOn(ch, msg, timeout) {
     if (trusted && !NO_UNLOCK.has(msg.action) && !ch.unlocked) {
-      const u = await unlockFirst(ch, timeout);
+      const u = heard(await unlockFirst(ch, timeout));
       if (!u.ok) return u;
     }
-    let r = await ch.send(msg, timeout);
+    let r = heard(await ch.send(msg, timeout));
     if (r.needApproval && trusted && !NO_UNLOCK.has(msg.action)) {
       // The home PC forgot this session (it restarted, or the session timed out): unlock again once.
       ch.unlocked = false;
-      const u = await unlockFirst(ch, timeout);
+      const u = heard(await unlockFirst(ch, timeout));
       if (!u.ok) return u;
-      r = await ch.send(msg, timeout);
+      r = heard(await ch.send(msg, timeout));
     }
     if (msg.action === "unlock" && r.ok) ch.unlocked = true;
     if (msg.action === "device-unlock") ch.unlocked = !!r.ok;
@@ -291,6 +322,12 @@ export function createAdminLink(d) {
 
   async function call(action, extra, opts) {
     const msg = Object.assign({ action }, extra);
+    // A change gets a request id; pressed again after an unconfirmed try, the same one.
+    const ukey = NO_ID.has(action) ? null : inflightKey(action, extra);
+    if (ukey) {
+      for (const [k, v] of unsure) if (now() - v.at > UNSURE_KEEP_MS) unsure.delete(k);
+      msg.reqId = (unsure.get(ukey) || {}).reqId || newRequestId(d.random);
+    }
     const timeout = (opts && opts.timeout) || (SLOW.has(action) ? 60000 : 20000);
     const tries = [];
     const started = now();
@@ -298,10 +335,14 @@ export function createAdminLink(d) {
     const done = (ch, r) => {
       lastPath = ch.label;
       lastTries = tries;
+      if (ukey) unsure.delete(ukey);
       if (ch.target) { preferred = ch.target.url; badUntil.delete(ch.target.url); }
       return r;
     };
-    const once = !NO_RETRY.has(action);
+    // Safe to send again after it may have arrived: it changes nothing twice by
+    // itself, or it has a request id the home PC knows.
+    const canRepeat = () => !NO_RETRY.has(action) || (!!msg.reqId && repeatSafe);
+    let lost = false;           // it went out at least once and no answer came back
     const read = READ.has(action);
     const sealedOk = fc.supported();
     let settled = false;        // a hedged read: the first answer wins, the other is ignored
@@ -336,7 +377,7 @@ export function createAdminLink(d) {
             suspect = { conn: c, until: now() + SUSPECT_MS };
             try { if (c.wake) c.wake(); } catch {}
           }
-          if (e.sent && !once) throw stop(fail(tries, started, { dropped: true }));
+          if (e.sent) { lost = true; if (!canRepeat()) throw stop(lostFail()); }
           if (e.kind === "not-connected" || silent) break;
           warm(sealedWays);
           c = await waitDirect(waitDirectMs, sealedWays);
@@ -370,7 +411,7 @@ export function createAdminLink(d) {
             if (!(e instanceof AdminError)) throw e;
             if (settled) return undefined;
             note(t.label, e.kind, now() - t0);
-            if (e.sent && !once) throw stop(fail(tries, started, { dropped: true }));
+            if (e.sent) { lost = true; if (!canRepeat()) throw stop(lostFail()); }
             if (e.kind === "auth" || e.kind === "banned") throw stop(fail(tries, started, {}));
             // A session the home PC no longer has: open a new one and try again.
             if (e.kind === "session" && attempt === 0) continue;
@@ -383,8 +424,19 @@ export function createAdminLink(d) {
       return undefined;
     }
 
+    // Gone out, no answer: remembered, so pressing it again soon reuses the id.
+    function lostFail() {
+      if (ukey) {
+        unsure.set(ukey, { reqId: msg.reqId, at: now() });
+        while (unsure.size > 50) unsure.delete(unsure.keys().next().value);
+      }
+      return fail(tries, started, { dropped: true, again: !!msg.reqId && repeatSafe });
+    }
+
     // Nothing answered and nothing was sent: a network that drops out for a
-    // few seconds (a train, a lift, flaky Wi-Fi) is waited out briefly.
+    // few seconds (a train, a lift, flaky Wi-Fi) is waited out briefly. A
+    // change that went out without an answer, with a request id the home PC
+    // knows, is sent again (same id) for longer, whatever the failures.
     let r;
     for (;;) {
       const c0 = directConn();
@@ -418,8 +470,13 @@ export function createAdminLink(d) {
         if (r === undefined && !gaveUp) r = await viaSealed();
       }
       if (gaveUp) throw gaveUp;
-      if (r !== undefined || now() - started >= rideOutMs || offlineNow()) break;
-      if (tries.some((t) => !RIDE_OUT_KINDS.has(t.kind))) break;
+      if (r !== undefined) break;
+      if (lost) {
+        if (now() - started >= oneShotMs) throw lostFail();
+      } else {
+        if (now() - started >= rideOutMs || offlineNow()) break;
+        if (tries.some((t) => !RIDE_OUT_KINDS.has(t.kind))) break;
+      }
       await sleep(2500);
     }
     if (r === undefined) {
@@ -459,12 +516,13 @@ export function createAdminLink(d) {
     });
   }
 
-  function fail(tries, started, { dropped }) {
+  function fail(tries, started, { dropped, again }) {
     lastTries = tries;
     lastPath = null;
     const kinds = new Set(tries.map((t) => t.kind));
     let message;
-    if (dropped) message = "The connection dropped while doing that, so it may or may not have happened. Check, then try again if needed.";
+    if (dropped && again) message = `The connection dropped while doing that, and your home server's answer still hadn't come back after ${Math.round((now() - started) / 1000)} s, so it isn't known yet whether it happened. Do the same thing again within 10 minutes to find out: your home server won't do it twice.`;
+    else if (dropped) message = "The connection dropped while doing that, so it may or may not have happened. Check, then try again if needed.";
     else if (kinds.has("banned")) message = "This account is banned on the home server.";
     else if (kinds.has("auth")) message = "The home server didn't accept this account's key. Restore your backup file on this browser.";
     else if (!fc.supported()) message = "This browser can't send sealed admin requests, and it isn't connected straight to your home server.";
@@ -476,7 +534,24 @@ export function createAdminLink(d) {
     else if (kinds.has("identity")) message = "A relay answered, but not with your home server's key, so nothing was sent through it.";
     else message = "Can't reach your home server or a backup relay from this network right now.";
     const diag = tries.map((t) => `${t.label}: ${REASONS[t.kind] || t.kind} (${secs(t.ms)})`).join(" · ") + ` · ${secs(now() - started)} in all`;
-    return new AdminError(message, { offline: !dropped, dropped: !!dropped, diag, tries });
+    return new AdminError(message, { offline: !dropped, dropped: !!dropped, again: !!(dropped && again), diag, tries });
+  }
+
+  // Owner on a backup relay: one held sealed request that comes back as soon as
+  // there's a notice for this account (or after `ms`), so an access request shows
+  // up in about a second. "ok": waited (notices went to onEvent). "old": this
+  // home PC can't hold requests (ask now and then instead). "failed": no way through.
+  async function waitEvents(ms) {
+    if (!fc.supported()) return "failed";
+    const t = targets().find((x) => sessions.has(x.url) && (badUntil.get(x.url) || 0) <= now());
+    if (!t) return "failed";
+    try {
+      const r = await sealedChannel(t).send({ action: "wait-events", ms: ms || WAIT_MS }, (ms || WAIT_MS) + 15000);
+      return r && r.waited ? "ok" : "old";
+    } catch (e) {
+      if (!(e instanceof AdminError)) throw e;
+      return "failed";
+    }
   }
 
   return {
@@ -488,6 +563,9 @@ export function createAdminLink(d) {
     get path() { return lastPath; },
     get tries() { return lastTries; },
     get sealed() { return !!lastPath && lastPath !== "direct connection"; },
+    // The home PC said a change can safely be sent again with its request id.
+    get repeatSafe() { return repeatSafe; },
+    waitEvents,
     reset() { sessions.clear(); badUntil.clear(); preferred = null; direct = { conn: null, nonce: null }; },
   };
 }
