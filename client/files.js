@@ -3,6 +3,7 @@
 // together on the other side. The relay never sees what's inside.
 
 import { b64, unb64 } from "./compat.js";
+import { safeMime, chunkOk } from "./logic.js";
 
 export const CHUNK_BYTES = 32 * 1024;   // fits the relay's 64 KB message limit after encryption
 export const MAX_FILE_BYTES = 10 * 1024 * 1024;
@@ -25,8 +26,10 @@ export async function toChunks(blob) {
   return out.length ? out : [""];
 }
 
+// The type is checked (logic.js safeMime): a received web page or SVG drawing
+// is kept as a plain download, so opening it can't run inside the app.
 export function fromChunks(parts, type) {
-  return new Blob(parts.map((p) => unb64(p)), { type: type || "application/octet-stream" });
+  return new Blob(parts.map((p) => unb64(p)), { type: safeMime(type) });
 }
 
 const loadImage = (blob) => new Promise((resolve, reject) => {
@@ -65,14 +68,28 @@ export async function preparePhoto(file) {
 
 // ---------- incoming pieces ----------
 
-const incoming = new Map(); // fid -> { parts: [], got: 0, total, envs: [] }
+const incoming = new Map(); // fid -> { parts: [], got: 0, total, bytes, envs: [] }
+// A sender can't make this browser hold more than this many unfinished
+// files, or more than a file's worth of pieces for one of them.
+const MAX_INCOMING = 64;
+const MAX_FILE_B64 = Math.ceil(MAX_FILE_BYTES / 3) * 4 + 4 * 4096;
 
 // Returns the finished Blob when the last piece arrives, otherwise null.
+// Pieces that make no sense (a number outside the file, a different piece
+// count than the first piece said, too much data) are ignored.
 export function addChunk(fid, index, total, data, type, env) {
+  if (!chunkOk(index, total, data)) return null;
   let f = incoming.get(fid);
-  if (!f) incoming.set(fid, (f = { parts: [], got: 0, total, envs: [] }));
-  if (env) f.envs.push(env);
-  if (f.parts[index] === undefined) { f.parts[index] = data; f.got++; }
+  if (!f) {
+    if (incoming.size >= MAX_INCOMING) incoming.delete(incoming.keys().next().value);
+    incoming.set(fid, (f = { parts: [], got: 0, total, bytes: 0, envs: [] }));
+  }
+  if (total !== f.total) return null;
+  if (env && f.envs.length < f.total * 2) f.envs.push(env);
+  if (f.parts[index] === undefined) {
+    if (f.bytes + data.length > MAX_FILE_B64) { incoming.delete(fid); return null; }
+    f.parts[index] = data; f.got++; f.bytes += data.length;
+  }
   if (f.got < f.total) return null;
   incoming.delete(fid);
   return { blob: fromChunks(f.parts, type), envs: f.envs };

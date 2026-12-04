@@ -112,26 +112,36 @@ export const Computers = {
     dialog.showModal();
   },
 
-  handleFileRequest(msg) {
+  // The requester, path, provider and purpose come from someone else: they're
+  // shown as text, and the buttons call these functions directly (no markup
+  // or inline handlers built from them).
+  showBanner(parts, onAllow, onDeny) {
     const banner = document.getElementById("remote-banner");
     if (!banner) return;
-    banner.innerHTML = `
-      ${msg.requester} requesting: <strong>${msg.path}</strong>
-      <button class="ghost small" onclick="Computers.approveFileTransfer('${msg.fileId}', '${msg.sessionId}')">Allow</button>
-      <button class="ghost small" onclick="Computers.denyFileTransfer('${msg.fileId}')">Deny</button>
-    `;
+    while (banner.firstChild) banner.removeChild(banner.firstChild);
+    for (const [text, bold] of parts) {
+      const node = bold ? document.createElement("strong") : document.createTextNode(String(text == null ? "" : text));
+      if (bold) node.textContent = String(text == null ? "" : text);
+      banner.appendChild(node);
+    }
+    for (const [label, fn] of [["Allow", onAllow], ["Deny", onDeny]]) {
+      const b = document.createElement("button");
+      b.className = "ghost small";
+      b.textContent = label;
+      b.onclick = fn;
+      banner.appendChild(b);
+    }
     banner.style.display = "block";
   },
 
+  handleFileRequest(msg) {
+    this.showBanner([[`${msg.requester} requesting: `], [msg.path, true]],
+      () => this.approveFileTransfer(msg.fileId, msg.sessionId), () => this.denyFileTransfer(msg.fileId));
+  },
+
   handleAIRequest(msg) {
-    const banner = document.getElementById("remote-banner");
-    if (!banner) return;
-    banner.innerHTML = `
-      ${msg.requester} wants to use your ${msg.provider} key for: <strong>${msg.purpose}</strong>
-      <button class="ghost small" onclick="Computers.approveAIRequest('${msg.requestId}', '${msg.sessionId}')">Allow</button>
-      <button class="ghost small" onclick="Computers.denyAIRequest('${msg.requestId}')">Deny</button>
-    `;
-    banner.style.display = "block";
+    this.showBanner([[`${msg.requester} wants to use your ${msg.provider} key for: `], [msg.purpose, true]],
+      () => this.approveAIRequest(msg.requestId, msg.sessionId), () => this.denyAIRequest(msg.requestId));
   },
 
   updateSessionStatus(msg) {

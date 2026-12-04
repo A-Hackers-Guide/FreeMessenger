@@ -12,6 +12,7 @@
 // how many, how quickly, and how long it's then kept).
 
 import { b64, unb64 } from "./compat.js";
+import { safeMime } from "./logic.js";
 
 export const MAX_BIG = 10 * 1024 ** 3;
 export const INLINE_MAX = 100 * 1024 * 1024; // up to this, it's downloaded automatically and shown in the chat
@@ -134,7 +135,7 @@ async function eachPiece(conn, base, big, onPiece, onProgress) {
 export async function fetchAll({ conn, base, big, type, onProgress }) {
   const parts = [];
   await eachPiece(conn, base, big, (d) => { parts.push(d); }, onProgress);
-  return new Blob(parts, { type: type || "application/octet-stream" });
+  return new Blob(parts, { type: safeMime(type) });
 }
 
 // Saves to disk without holding the whole file in memory: straight to a file

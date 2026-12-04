@@ -148,7 +148,8 @@ export function showStats(id) {
     dlg.button("Close", "primary");
     return dlg.show();
   }
-  const by = {}, days = {}, emo = {};
+  // No built-in keys: a name or reaction like "constructor" counts like any other.
+  const by = Object.create(null), days = Object.create(null), emo = Object.create(null);
   let photos = 0, videos = 0, voice = 0, filesN = 0, links = 0, words = 0;
   msgs.forEach((m) => {
     const who = whoSaid(id, m);

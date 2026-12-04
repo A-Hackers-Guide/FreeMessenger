@@ -9,7 +9,12 @@
 
 // ---------- links ----------
 
-const LINK_SRC = "\\bhttps?:\\/\\/[^\\s<>\"']+[^\\s<>\"'.,;:!?)\\]]";
+// Invisible and direction-changing characters (and control characters) end a
+// link, so the address people see is always the one it opens. Without this,
+// a right-to-left override inside a link could make it read backwards.
+const HIDDEN_CHARS = "\u0000-\u001f\u007f\u061c\u200e\u200f\u202a-\u202e\u2060-\u2069\ufeff";
+const LINK_SRC = "\\bhttps?:\\/\\/[^\\s<>\"'" + HIDDEN_CHARS + "]+[^\\s<>\"'.,;:!?)\\]" + HIDDEN_CHARS + "]";
+export const LINK_PATTERN = LINK_SRC;
 
 // Every web address in the text: [{ start, end, url }].
 export function findLinks(text) {
@@ -427,3 +432,167 @@ export function saveFolder(folders, input, makeId) {
 }
 
 export const removeFolder = (folders, fid) => cleanFolders(folders).filter((f) => f.id !== fid);
+
+// ---------- things other people send ----------
+//
+// Everything below checks data that arrives from someone else (messages,
+// profiles, files) before it's saved or drawn.
+
+// Names, file names and group names: no control characters and none of the
+// invisible marks that reorder text (a name ending in a right-to-left
+// override could make "invoice[RLO]fdp.exe" look like "invoiceexe.pdf", or
+// push the real @username out of sight). Joiners used by emoji and by
+// scripts like Persian stay.
+const NAME_STRIP = /[\u0000-\u001f\u007f\u061c\u200b\u200e\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g;
+const NAME_BAD = new RegExp(NAME_STRIP.source);
+export function cleanName(s, max, keepLines) {
+  let out = String(s == null ? "" : s);
+  if (keepLines) out = out.split("\n").map((l) => l.replace(NAME_STRIP, "")).join("\n");
+  else out = out.replace(NAME_STRIP, "");
+  out = out.trim();
+  return max ? out.slice(0, max) : out;
+}
+
+// Message, file and story ids: what this app makes (UUIDs) and nothing that
+// could break out of a CSS selector or bloat storage.
+export const cleanId = (v) => (typeof v === "string" && /^[A-Za-z0-9_.:-]{1,80}$/.test(v) ? v : null);
+export const cleanGid = (v) => (typeof v === "string" && /^[0-9a-f-]{36}$/.test(v) ? v : null);
+
+// The type a received file is stored and shown with. Only kinds that can't
+// run anything when opened keep their type: photos the app can measure,
+// audio and video. Everything else (web pages, SVG drawings, XML, scripts…)
+// becomes a plain download, so opening it can never run inside the app.
+export function safeMime(type) {
+  const t = String(type || "").split(";")[0].trim().toLowerCase();
+  if (/^image\/(png|jpeg|gif|webp)$/.test(t)) return t;
+  if (/^(audio|video)\/[a-z0-9][a-z0-9.+-]{0,40}$/.test(t)) return t;
+  return "application/octet-stream";
+}
+
+// Width and height from the first bytes of a PNG, GIF, JPEG or WebP, or null.
+export function imageSize(b) {
+  if (!b || b.length < 10) return null;
+  const u16be = (i) => (b[i] << 8) | b[i + 1];
+  const u32be = (i) => ((b[i] << 24) >>> 0) + ((b[i + 1] << 16) | (b[i + 2] << 8) | b[i + 3]);
+  const tag = (i, s) => s.split("").every((c, k) => b[i + k] === c.charCodeAt(0));
+  if (b[0] === 0x89 && tag(1, "PNG") && tag(12, "IHDR") && b.length >= 24) return { w: u32be(16), h: u32be(20) };
+  if (tag(0, "GIF8")) return { w: b[6] | (b[7] << 8), h: b[8] | (b[9] << 8) };
+  if (b[0] === 0xff && b[1] === 0xd8) {
+    let i = 2;
+    while (i + 9 < b.length) {
+      if (b[i] !== 0xff) return null;
+      const mk = b[i + 1];
+      if (mk === 0xff) { i++; continue; }
+      if (mk === 0x01 || (mk >= 0xd0 && mk <= 0xd8)) { i += 2; continue; }
+      if (mk >= 0xc0 && mk <= 0xcf && mk !== 0xc4 && mk !== 0xc8 && mk !== 0xcc) return { w: u16be(i + 7), h: u16be(i + 5) };
+      i += 2 + u16be(i + 2);
+    }
+    return null;
+  }
+  if (tag(0, "RIFF") && tag(8, "WEBP") && b.length >= 30) {
+    if (tag(12, "VP8 ")) return { w: (b[26] | (b[27] << 8)) & 0x3fff, h: (b[28] | (b[29] << 8)) & 0x3fff };
+    if (tag(12, "VP8L")) return { w: 1 + (((b[22] & 0x3f) << 8) | b[21]), h: 1 + (((b[24] & 0x0f) << 10) | (b[23] << 2) | ((b[22] & 0xc0) >> 6)) };
+    if (tag(12, "VP8X")) return { w: 1 + (b[24] | (b[25] << 8) | (b[26] << 16)), h: 1 + (b[27] | (b[28] << 8) | (b[29] << 16)) };
+  }
+  return null;
+}
+
+// A tiny file can claim a picture of billions of pixels; drawing it would
+// use gigabytes and crash the tab every time the chat opens.
+export const MAX_IMAGE_PIXELS = 50e6;
+export const MAX_IMAGE_SIDE = 20000;
+export function imageOk(bytes) {
+  const s = imageSize(bytes);
+  return !!s && s.w >= 1 && s.h >= 1 && s.w <= MAX_IMAGE_SIDE && s.h <= MAX_IMAGE_SIDE && s.w * s.h <= MAX_IMAGE_PIXELS;
+}
+
+// A picture sent inline (profile photo, group photo, story, link preview):
+// a base64 data: address of a photo type, of a sane size and dimensions.
+export function dataImageOk(url, maxLen) {
+  if (typeof url !== "string" || url.length > (maxLen || 400000)) return false;
+  const m = /^data:image\/(png|jpeg|gif|webp);base64,([A-Za-z0-9+/=]+)$/.exec(url);
+  if (!m) return false;
+  let bin;
+  try { bin = atob(m[2]); } catch (e) { return false; }
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return imageOk(bytes);
+}
+
+// The size a photo says it is, used to hold its place while it loads.
+export function cleanDims(w, h) {
+  w = Number(w); h = Number(h);
+  if (!(Number.isFinite(w) && Number.isFinite(h) && w >= 1 && h >= 1)) return null;
+  const k = Math.min(1, 4096 / Math.max(w, h));
+  return { w: Math.max(1, Math.round(w * k)), h: Math.max(1, Math.round(h * k)) };
+}
+
+// A reaction is a short emoji, not words ("constructor", "__proto__") or markup.
+export function cleanReaction(e) {
+  if (typeof e !== "string") return null;
+  const s = e.trim();
+  if (!s || s.length > 16 || /[A-Za-z<>&"'`\\/=_$]/.test(s) || NAME_BAD.test(s)) return null;
+  return s;
+}
+
+// Reactions grouped by emoji: [[emoji, [who, ...]], ...] in first-seen order.
+// A Map, so no emoji can collide with a built-in object property.
+export function groupReactions(reactions) {
+  const out = new Map();
+  if (!reactions || typeof reactions !== "object") return [];
+  for (const who of Object.keys(reactions)) {
+    const e = reactions[who];
+    if (typeof e !== "string" || !e) continue;
+    if (!out.has(e)) out.set(e, []);
+    out.get(e).push(who);
+  }
+  return Array.from(out.entries());
+}
+
+// JSON from someone else: keys that could change how objects behave
+// (__proto__, constructor, prototype) are dropped, and very deep nesting is
+// refused instead of being walked by the rest of the app.
+const BAD_KEYS = ["__proto__", "constructor", "prototype"];
+export function safeJson(text, maxDepth) {
+  const limit = maxDepth || 32;
+  const root = JSON.parse(text);
+  const stack = [[root, 0]];
+  while (stack.length) {
+    const [v, d] = stack.pop();
+    if (!v || typeof v !== "object") continue;
+    if (d >= limit) throw new Error("too deeply nested");
+    for (const k of BAD_KEYS) if (Object.prototype.hasOwnProperty.call(v, k)) delete v[k];
+    for (const k of Object.keys(v)) if (v[k] && typeof v[k] === "object") stack.push([v[k], d + 1]);
+  }
+  return root;
+}
+
+// Someone's public profile, as this browser keeps it. The relay checks
+// profiles too; this is the same check here, for relays that don't.
+const PROFILE_LIMITS = { display: 40, real: 60, status: 80, bio: 300 };
+const AVATAR_FX = ["glow", "rainbow", "pulse", "neon", "fire", "orbit", "sparkle", "float"];
+export function cleanProfile(p) {
+  const out = {};
+  if (!p || typeof p !== "object") return out;
+  for (const k of Object.keys(PROFILE_LIMITS)) {
+    if (typeof p[k] === "string") { const v = cleanName(p[k], PROFILE_LIMITS[k], k === "bio"); if (v) out[k] = v; }
+  }
+  if (dataImageOk(p.avatar, 300 * 1024)) out.avatar = p.avatar;
+  if (typeof p.fx === "string" && AVATAR_FX.indexOf(p.fx) !== -1) out.fx = p.fx;
+  if (p.av === 1) out.av = 1;
+  return out;
+}
+
+// Pieces of a file (32 KB each, base64): is this one plausible?
+export const MAX_FILE_PIECES = 4096;
+export function chunkOk(index, total, data) {
+  return Number.isInteger(total) && total >= 1 && total <= MAX_FILE_PIECES &&
+    Number.isInteger(index) && index >= 0 && index < total && typeof data === "string" && data.length <= 200000;
+}
+
+// What a notification may say, given Settings → Notifications ("full",
+// "name" or "none") and whether the chat is locked.
+export function callNotice(mode, locked, name, video) {
+  const hide = mode === "none" || !!locked;
+  return { title: hide ? "Incoming call" : `${name} is calling`, body: hide ? "Open FreeMessenger to answer." : video ? "Video call" : "Voice call" };
+}

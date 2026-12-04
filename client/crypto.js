@@ -10,6 +10,7 @@
 // signatures and ciphertext, so the two kinds of users can talk to each other.
 
 import { utf8, fromUtf8, b64, unb64, randomBytes } from "./compat.js";
+import { safeJson } from "./logic.js";
 
 const SIG = { name: "ECDSA", namedCurve: "P-256" };
 const ECDH = { name: "ECDH", namedCurve: "P-256" };
@@ -158,11 +159,19 @@ export async function encrypt(identity, theirEcdhPub, payload) {
 }
 
 // Throws if the message wasn't really encrypted by the claimed sender.
+// The relay refuses envelopes over 160 KB; one that's bigger didn't come
+// through a working relay and isn't read at all. What's inside is parsed
+// with safeJson (logic.js): no __proto__/constructor keys, no deep nesting.
+export const MAX_ENVELOPE = 160 * 1024;
 export async function decrypt(identity, theirEcdhPub, body) {
-  const { iv, ct } = JSON.parse(body);
+  if (typeof body !== "string" || body.length > MAX_ENVELOPE) throw new Error("envelope too large");
+  const { iv, ct } = safeJson(body, 4);
+  if (typeof iv !== "string" || typeof ct !== "string") throw new Error("bad envelope");
   const key = await sharedKey(identity, theirEcdhPub);
   const pt = await (await engine()).decrypt(key, unb64(iv), unb64(ct));
-  return JSON.parse(fromUtf8(pt));
+  const payload = safeJson(fromUtf8(pt));
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new Error("bad message");
+  return payload;
 }
 
 // Short code both people can compare out loud to confirm nobody is in the middle.

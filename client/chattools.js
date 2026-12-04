@@ -20,6 +20,7 @@
 import { store } from "./store.js";
 import { clear, openDialog, closeDialog } from "./compat.js";
 import { searchEmoji, emojiName, quickReactions } from "./polish.js";
+import { LINK_PATTERN, cleanName } from "./logic.js";
 
 const $ = (id) => document.getElementById(id);
 let ctx = null;
@@ -27,7 +28,8 @@ const S = () => ctx.settings;
 const saveSettings = () => store.set("settings", ctx.settings);
 const reduceMotion = () => { try { return matchMedia("(prefers-reduced-motion: reduce)").matches || document.documentElement.hasAttribute("data-reducemotion"); } catch (e) { return false; } };
 const human = (n) => (n < 1024 ? n + " B" : n < 1048576 ? (n / 1024).toFixed(0) + " KB" : n < 1073741824 ? (n / 1048576).toFixed(1) + " MB" : (n / 1073741824).toFixed(2) + " GB");
-const LINK_RE = /\bhttps?:\/\/[^\s<>"']+[^\s<>"'.,;:!?)\]]/gi;
+// The same links the chat shows (logic.js): they end at hidden direction marks.
+const LINK_RE = new RegExp(LINK_PATTERN, "gi");
 const HAS_LINK = /\bhttps?:\/\/\S/i;
 
 function makeDialog(cls, title) {
@@ -246,7 +248,7 @@ function describe(u) {
   else if (/\.(mp4|webm|mov|mkv)$/i.test(last)) { kind = "🎬"; title = last; }
   else if (/\.(mp3|ogg|wav|flac|m4a)$/i.test(last)) { kind = "🎵"; title = last; }
   else if (last && last.length > 2 && !/^\d+$/.test(last)) title = last.replace(/\.[a-z0-9]{2,5}$/i, "").replace(/[-_+]+/g, " ").slice(0, 80);
-  return { url: url.href, host, kind, title, warn };
+  return { url: url.href, host, kind, title: cleanName(title, 80), warn };
 }
 
 // A card under a message for its links, made only from the address itself.
@@ -441,7 +443,7 @@ async function buildHtml(id, withPhotos) {
       }
       if (!shown) body += `<p class="att">${esc(ctx.previewText(Object.assign({}, m, { text: "" })))}${m.file.size ? " (" + human(m.file.size) + ")" : ""}</p>`;
     } else if (!m.text) body += `<p class="att">${esc(ctx.previewText(m) || "")}</p>`;
-    if (m.text) body += `<p>${esc(m.text).replace(/\n/g, "<br>").replace(/\bhttps?:\/\/[^\s<>"']+[^\s<>"'.,;:!?)\]]/gi, (u) => `<a href="${u}" rel="noopener noreferrer nofollow">${u}</a>`)}</p>`;
+    if (m.text) body += `<p>${esc(m.text).replace(/\n/g, "<br>").replace(new RegExp(LINK_PATTERN, "gi"), (u) => `<a href="${u}" rel="noopener noreferrer nofollow">${u}</a>`)}</p>`;
     const reacts = m.reactions ? Object.keys(m.reactions).map((k) => m.reactions[k]).join(" ") : "";
     rows.push(`<li class="${m.mine ? "me" : "them"}"><div class="b"><b>${esc(who)}</b>${body}<small>${esc(d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }))}${m.edited ? " · edited" : ""}${reacts ? " · " + esc(reacts) : ""}</small></div></li>`);
   }

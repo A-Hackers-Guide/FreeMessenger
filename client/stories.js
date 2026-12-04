@@ -5,9 +5,11 @@
 
 import { store } from "./store.js";
 import { clear, uuid, openDialog, closeDialog } from "./compat.js";
+import { cleanId, dataImageOk } from "./logic.js";
 
 const $ = (id) => document.getElementById(id);
 const DAY = 24 * 3600e3;
+const MAX_PER_PERSON = 30;
 const BGS = ["#2f6fed", "#7c3aed", "#db2777", "#ea580c", "#16a34a", "#0f172a", "#0891b2"];
 let ctx = null; // { me(), contacts(), send(to, payload), name(user), avatar(el, user), toast(), shrink(file) }
 let viewing = null;
@@ -83,8 +85,10 @@ function post() {
 export function receive(from, p, ts) {
   const list = load();
   if (p.kind === "story") {
-    if (typeof p.sid !== "string" || list.some((s) => s.sid === p.sid)) return;
-    const image = typeof p.image === "string" && p.image.length < 200000 && /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(p.image) ? p.image : null;
+    if (!cleanId(p.sid) || list.some((s) => s.sid === p.sid)) return;
+    // One person can't fill this browser's storage with stories.
+    if (list.filter((s) => s.from === from).length >= MAX_PER_PERSON) return;
+    const image = /^data:image\/(jpeg|png|webp);/.test(String(p.image)) && dataImageOk(p.image, 200000) ? p.image : null;
     list.push({ sid: p.sid, from, ts: Math.min(ts, Date.now()), text: String(p.text || "").slice(0, 500), bg: BGS.indexOf(p.bg) !== -1 ? p.bg : BGS[0], image, seen: false });
     save(list);
     render();

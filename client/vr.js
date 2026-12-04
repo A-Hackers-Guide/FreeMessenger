@@ -595,15 +595,32 @@ function openWindow() {
 }
 
 // ----- presence + ball sync over the messenger -----
+// Checks for what other people in the Loft send.
+const MAX_WINDOWS = 32;
+const vec = (a, n) => (Array.isArray(a) && a.length === n && a.every((x) => typeof x === "number" && Number.isFinite(x) && Math.abs(x) < 1e4) ? a.slice() : null);
+const winId = (id, from) => typeof id === "string" && id.length <= 64 && id.indexOf(from + ":") === 0 && /^[a-z0-9_]+:\d+$/.test(id);
+// A window someone opened, checked, or null to ignore it.
+export function peerWindow(windows, from, p) {
+  if (!p || !winId(p.id, from) || !vec(p.p, 3)) return null;
+  if (!Object.prototype.hasOwnProperty.call(windows, p.id) && Object.keys(windows).length >= MAX_WINDOWS) return null;
+  return { p: vec(p.p, 3), q: vec(p.q, 4) || [0, 0, 0, 1], owner: from };
+}
+
 export function onPeer(from, p) {
   if (!loft || !p || p.room !== loft.room || from === loft.me) return;
   if (p.op === "leave") { delete loft.peers[from]; updatePresence(); return; }
-  if (p.op === "window") { loft.windows[p.id] = { p: p.p, q: p.q, owner: p.owner || from }; return; }
-  if (p.op === "window-del") { delete loft.windows[p.id]; return; }
+  // Windows: ids look like "name:time" and belong to whoever sent them; a
+  // few dozen at most, at real positions.
+  if (p.op === "window") {
+    const w = peerWindow(loft.windows, from, p);
+    if (w) loft.windows[p.id] = w;
+    return;
+  }
+  if (p.op === "window-del") { if (winId(p.id, from)) delete loft.windows[p.id]; return; }
   if (p.op === "ball") {
     // Someone else owns the ball now (or reports its rest state). Adopt it.
     if (p.held || loft.ballOwner !== loft.me) {
-      loft.ball = { p: p.p ? p.p.slice() : BALL_START.slice(), v: p.v ? p.v.slice() : [0, 0, 0] };
+      loft.ball = { p: vec(p.p, 3) || BALL_START.slice(), v: vec(p.v, 3) || [0, 0, 0] };
       loft.ballOwner = p.held ? from : null;
     }
     return;
@@ -611,8 +628,8 @@ export function onPeer(from, p) {
   if (p.op === "pose" || p.op === "join") {
     const prev = loft.peers[from] || {};
     loft.peers[from] = {
-      head: Array.isArray(p.h) ? p.h : (prev.head || [0, 1.6, -1]),
-      quat: p.q || prev.quat || [0, 0, 0, 1],
+      head: vec(p.h, 3) || prev.head || [0, 1.6, -1],
+      quat: vec(p.q, 4) || prev.quat || [0, 0, 0, 1],
       l: p.l || null, r: p.r || null,
       col: prev.col || hashColor(from),
       seen: Date.now(),

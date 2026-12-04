@@ -12,7 +12,8 @@ export function newGame(type, starter) {
 }
 
 export function clean(g) {
-  if (!g || !SIZE[g.type]) return null;
+  // Own keys only: "constructor" or "__proto__" isn't a game.
+  if (!g || typeof g.type !== "string" || !Object.prototype.hasOwnProperty.call(SIZE, g.type)) return null;
   return newGame(g.type, String((g.players || [])[0] || ""));
 }
 

@@ -81,7 +81,10 @@ function profileOf(name) {
   return a ? Object.assign({}, e.p, { avatar: a }) : e.p;
 }
 function rememberProfile(name, p) {
-  p = Object.assign({}, p || {});
+  // Checked here too (logic.js), not only by the relay: a picture must be an
+  // inline photo (never a web address that would be fetched from someone
+  // else's server), and names lose hidden direction marks.
+  p = Logic.cleanProfile(p);
   delete p.av;
   if (p.avatar) {
     if (avatarMem.get(name) !== p.avatar) { avatarMem.set(name, p.avatar); files.put("avatar:" + name, p.avatar); }
@@ -135,11 +138,11 @@ function chatTitle(id) {
   if (me && id === me.username) return "⭐ Saved messages";
   const c = chats[id] || {};
   if (isBroadcast(id)) return "📢 " + (c.name || "Broadcast");
-  if (isGroup(id)) return c.name || "Group";
-  const shown = c.nickname || profileOf(id).display;
+  if (isGroup(id)) return Logic.cleanName(c.name, 60) || "Group";
+  const shown = c.nickname || Logic.cleanName(profileOf(id).display, 40);
   return shown ? `${shown} (@${id})` : "@" + id;
 }
-const shortName = (name) => (chats[name] && chats[name].nickname) || profileOf(name).display || "@" + name;
+const shortName = (name) => (chats[name] && chats[name].nickname) || Logic.cleanName(profileOf(name).display, 40) || "@" + name;
 
 // ---------- relay ----------
 
@@ -369,7 +372,9 @@ async function handleIncoming(env) {
       return; // not really from them, or corrupted — drop it
     }
   }
-  if (chats[env.from] && chats[env.from].blocked) {
+  // Blocked, or a group id this app never makes (it becomes a chat id and a
+  // storage key): dropped.
+  if ((chats[env.from] && chats[env.from].blocked) || (p.gid !== undefined && !Logic.cleanGid(p.gid))) {
     if (!env.ephemeral) conn.ack([{ id: env.id, ts: env.ts }]);
     return;
   }
@@ -415,7 +420,8 @@ async function handleIncoming(env) {
     case "pin": {
       const c = chats[id];
       if (!c) return;
-      c.pinned = p.on ? String(p.mid) : null;
+      if (p.on && !Logic.cleanId(p.mid)) return;
+      c.pinned = p.on ? p.mid : null;
       saveChats();
       if (active === id) renderHeader();
       return systemMessage(id, `${shortName(env.from)} ${p.on ? "pinned" : "unpinned"} a message`, env.ts);
@@ -434,7 +440,9 @@ async function handleIncoming(env) {
       const m = findMessage(id, p.mid);
       if (!m) return;
       const reactions = Object.assign({}, m.reactions);
-      if (p.emoji) reactions[env.from] = String(p.emoji).slice(0, 16); else delete reactions[env.from];
+      const emoji = p.emoji ? Logic.cleanReaction(p.emoji) : null;
+      if (p.emoji && !emoji) return; // not an emoji: ignored
+      if (emoji) reactions[env.from] = emoji; else delete reactions[env.from];
       return patchMessage(id, p.mid, { reactions });
     }
     case "receipt":
@@ -453,33 +461,52 @@ async function handleIncoming(env) {
   }
 }
 
+// A received file's details, checked (logic.js): an id that's safe to use
+// as a key, a name without hidden direction marks, and a type that can't
+// run anything when opened (a web page or SVG becomes a plain download).
+function cleanFileInfo(p) {
+  const fid = Logic.cleanId(p.fid);
+  if (!fid) return null;
+  const type = Logic.safeMime(p.type);
+  const dims = Logic.cleanDims(p.w, p.h);
+  const duration = Number(p.duration);
+  return {
+    fid, name: Logic.cleanName(p.name, 200) || "file", type,
+    size: Math.max(0, Number(p.size) || 0), n: Math.max(1, Math.min(Logic.MAX_FILE_PIECES, Number(p.n) || 1)),
+    w: dims ? dims.w : undefined, h: dims ? dims.h : undefined, voice: !!p.voice && /^audio\//.test(type),
+    duration: Number.isFinite(duration) && duration > 0 ? Math.min(duration, 86400) : undefined,
+    sticker: !!p.sticker && /^image\//.test(type),
+    once: !!p.once && /^image\//.test(type),
+    vnote: !!p.vnote && /^video\//.test(type),
+  };
+}
+
 function receiveMessage(id, env, p) {
-  if (findMessage(id, p.mid)) return;
+  const mid = Logic.cleanId(p.mid);
+  if (!mid || findMessage(id, mid)) return;
+  const fileInfo = p.kind === "file" ? cleanFileInfo(p) : null;
+  if (p.kind === "file" && !fileInfo) return;
   ensureChat(id);
   const m = {
-    mid: p.mid,
+    mid,
     from: env.from,
     mine: false,
     text: String(p.text || "").slice(0, 8000),
     ts: env.ts,
   };
-  if (p.reply && p.reply.mid) m.reply = { mid: String(p.reply.mid), from: String(p.reply.from || ""), text: String(p.reply.text || "").slice(0, 200) };
-  if (p.exp) m.exp = Math.min(Number(p.exp), env.ts + 31 * 86400e3);
+  if (p.reply && Logic.cleanId(p.reply.mid)) m.reply = { mid: p.reply.mid, from: USERNAME.test(String(p.reply.from || "")) ? String(p.reply.from) : "", text: String(p.reply.text || "").slice(0, 200) };
+  if (p.exp && Number.isFinite(Number(p.exp))) m.exp = Math.min(Number(p.exp), env.ts + 31 * 86400e3);
   Object.assign(m, cleanExtras(p));
   if (p.kind === "file") {
-    m.file = {
-      fid: String(p.fid), name: String(p.name || "file").slice(0, 200), type: String(p.type || ""),
-      size: Number(p.size) || 0, n: Number(p.n) || 1, w: p.w, h: p.h, voice: !!p.voice, duration: p.duration,
-      sticker: !!p.sticker && /^image\//.test(String(p.type || "")),
-      once: !!p.once && /^image\//.test(String(p.type || "")),
-      vnote: !!p.vnote && /^video\//.test(String(p.type || "")),
-    };
+    m.file = fileInfo;
     const big = BigFile.cleanBig(p.big);
     if (big) {
       m.file.big = big;
       if (m.file.size <= BigFile.INLINE_MAX) setTimeout(() => fetchBig(id, m.mid, false), 300);
     }
-    files.get(m.file.fid).then((blob) => { if (blob) patchMessage(id, m.mid, { file: Object.assign({}, m.file, { ready: true }) }); });
+    // The pieces got here first: the saved file's checked type wins (a
+    // picture too big to draw safely was kept as a plain download).
+    files.get(m.file.fid).then((blob) => { if (blob) patchMessage(id, m.mid, { file: fileReady(m.file, blob) }); });
   }
   if (m.game) m.game.players = [env.from];
   clearTyping(id, env.from);
@@ -498,16 +525,30 @@ function receiveMessage(id, env, p) {
 
 async function handleChunk(env, p) {
   const id = p.gid ? "g:" + p.gid : env.from;
-  const done = F.addChunk(String(p.fid), Number(p.i), Number(p.n), String(p.data), String(p.type || ""), { id: env.id, ts: env.ts });
+  const fid = Logic.cleanId(p.fid);
+  if (!fid) { if (!env.ephemeral) conn.ack([{ id: env.id, ts: env.ts }]); return; }
+  const done = F.addChunk(fid, Number(p.i), Number(p.n), String(p.data), String(p.type || ""), { id: env.id, ts: env.ts });
   if (!done) {
-    if (active === id) updateProgress(id, p.fid);
+    if (active === id) updateProgress(id, fid);
     return;
   }
-  await files.put(String(p.fid), done.blob);
+  const blob = await checkedPicture(done.blob);
+  await files.put(fid, blob);
   conn.ack(done.envs);
-  const m = loadChat(id).find((x) => x.file && x.file.fid === p.fid);
-  if (m) patchMessage(id, m.mid, { file: Object.assign({}, m.file, { ready: true }) });
+  const m = loadChat(id).find((x) => x.file && x.file.fid === fid);
+  if (m) patchMessage(id, m.mid, { file: fileReady(m.file, blob) });
 }
+
+// A received picture is measured before it's ever drawn: one that claims to
+// be huge (a few KB that would take gigabytes to show) is kept as a plain
+// download instead (logic.js imageOk).
+async function checkedPicture(blob) {
+  if (!/^image\//.test(blob.type)) return blob;
+  let ok = false;
+  try { ok = Logic.imageOk(await F.readBytes(blob.slice(0, 1048576))); } catch {}
+  return ok ? blob : new Blob([blob], { type: "application/octet-stream" });
+}
+const fileReady = (f, blob) => Object.assign({}, f, { ready: true }, blob.type === "application/octet-stream" ? { type: blob.type, sticker: false, once: false, vnote: false, voice: false } : {});
 
 // Polls, stickers, link previews and "forwarded", as received. Never trusted
 // beyond what's needed to show them.
@@ -532,8 +573,8 @@ function cleanExtras(p) {
   }
   const pv = p.preview;
   if (pv && typeof pv.url === "string" && /^https?:\/\//.test(pv.url) && typeof pv.title === "string") {
-    out.preview = { url: pv.url.slice(0, 2000), title: pv.title.slice(0, 200), desc: String(pv.desc || "").slice(0, 300), site: String(pv.site || "").slice(0, 100) };
-    if (typeof pv.image === "string" && pv.image.length < 90000 && /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(pv.image)) out.preview.image = pv.image;
+    out.preview = { url: pv.url.slice(0, 2000), title: Logic.cleanName(pv.title, 200), desc: Logic.cleanName(pv.desc, 300), site: Logic.cleanName(pv.site, 100) };
+    if (/^data:image\/(jpeg|png|webp);/.test(String(pv.image)) && Logic.dataImageOk(pv.image, 90000)) out.preview.image = pv.image;
   }
   if (p.fwd) out.fwd = true;
   if (p.once) out.once = true;
@@ -587,7 +628,7 @@ function handleGroupEvent(from, p, ts) {
     return systemMessage(id, `${shortName(from)} joined with the invite link`, ts);
   }
   const members = cleanMembers(p.members);
-  const name = String(p.name || "Group").slice(0, 60);
+  const name = Logic.cleanName(p.name, 60) || "Group";
   const admins = cleanMembers(p.admins).filter((n) => members.indexOf(n) !== -1);
   if (p.op === "leave") {
     if (!c || c.members.indexOf(from) === -1) return;
@@ -616,8 +657,8 @@ function handleGroupEvent(from, p, ts) {
   const removed = c && !c.pending ? c.members.filter((n) => members.indexOf(n) === -1 && n !== from) : [];
   chats[id] = Object.assign(c || { last: 0, unread: 0, preview: "" }, { type: "group", name, members, pending: false, left: false });
   if (admins.length) chats[id].admins = admins;
-  if (typeof p.desc === "string") chats[id].desc = p.desc.slice(0, 500);
-  if (p.photo === null || (typeof p.photo === "string" && p.photo.length < 90000 && /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(p.photo))) chats[id].photo = p.photo || undefined;
+  if (typeof p.desc === "string") chats[id].desc = Logic.cleanName(p.desc, 500, true);
+  if (p.photo === null || (/^data:image\/(jpeg|png|webp);/.test(String(p.photo)) && Logic.dataImageOk(p.photo, 90000))) chats[id].photo = p.photo || undefined;
   const wasAdminsOnly = !!(c && c.adminsOnly);
   chats[id].adminsOnly = !!p.adminsOnly;
   if (c && !c.pending && wasAdminsOnly !== !!p.adminsOnly) systemMessage(id, p.adminsOnly ? `${shortName(from)} made this an announcement group: only admins can send messages` : `${shortName(from)} let everyone send messages again`, ts);
@@ -1268,6 +1309,7 @@ function linkify(el, text) {
     const a = document.createElement("a");
     a.href = url;
     a.textContent = url;
+    a.dir = "ltr"; // kept apart from direction marks in the text around it
     a.target = "_blank";
     a.rel = "noopener noreferrer nofollow";
     if (isOwnMessageLink(url)) {
@@ -1294,8 +1336,13 @@ const emojiOnly = Logic.emojiOnly;
 const blobUrls = new Map();
 async function blobUrl(fid) {
   if (blobUrls.has(fid)) return blobUrls.get(fid);
-  const blob = await files.get(fid);
+  let blob = await files.get(fid);
   if (!blob) return null;
+  // An address for a saved file opens as part of this app (same origin), so
+  // only types that can't run scripts keep theirs: a web page or SVG saved
+  // before files were checked opens as a plain download (logic.js safeMime).
+  const type = Logic.safeMime(blob.type);
+  if (type !== blob.type) blob = new Blob([blob], { type });
   const url = URL.createObjectURL(blob);
   blobUrls.set(fid, url);
   return url;
@@ -1363,16 +1410,19 @@ function renderFile(id, m, bubble) {
     box.dataset.progress = f.fid;
     return;
   }
-  const isImage = /^image\//.test(f.type);
-  const isVideo = /^video\//.test(f.type);
-  const isAudio = f.voice || /^audio\//.test(f.type);
+  // Drawn by the type it's opened with (blobUrl): an SVG is a download card.
+  const shownType = Logic.safeMime(f.type);
+  const isImage = /^image\//.test(shownType);
+  const isVideo = /^video\//.test(shownType);
+  const isAudio = (f.voice && !isImage && !isVideo) || /^audio\//.test(shownType);
+  const fileName = Logic.cleanName(f.name, 200) || "file";
   // Pictures get their place (and size) right away, so the list doesn't jump
   // when they load; the file itself is only read from storage when the
   // message scrolls near the screen.
   let img = null;
   if (isImage) {
     img = document.createElement("img");
-    img.alt = f.name;
+    img.alt = fileName;
     img.className = "lazy";
     if (f.w && f.h) { img.width = f.w; img.height = f.h; }
     box.appendChild(img);
@@ -1384,7 +1434,7 @@ function renderFile(id, m, bubble) {
       img.src = url;
       img.dataset.fid = f.fid;
       img.classList.remove("lazy");
-      img.onclick = (e) => { e.stopPropagation(); openViewer(url, f.name); };
+      img.onclick = (e) => { e.stopPropagation(); openViewer(url, fileName); };
     } else if (isVideo && f.vnote) {
       // Round video message: plays silently on a loop while it's on screen; tap for sound.
       const v = document.createElement("video");
@@ -1436,10 +1486,10 @@ function renderFile(id, m, bubble) {
       const a = document.createElement("a");
       a.href = url;
       a.dataset.fid = f.fid;
-      a.download = f.name;
+      a.download = fileName;
       a.className = "file-card";
       a.innerHTML = `<span class="file-icon">📎</span><span class="file-meta"><strong></strong><small></small></span>`;
-      a.querySelector("strong").textContent = f.name;
+      a.querySelector("strong").textContent = fileName;
       a.querySelector("small").textContent = F.humanSize(f.size) + " · Save";
       a.onclick = (e) => e.stopPropagation();
       box.appendChild(a);
@@ -1540,18 +1590,18 @@ function renderMessage(id, m) {
     else { const cards = Tools.linkCards(m); if (cards) bubble.appendChild(cards); }
   }
   li.appendChild(bubble);
-  const reactions = m.reactions && Object.keys(m.reactions);
-  if (reactions && reactions.length && !m.deleted) {
+  // Grouped in a Map (logic.js): a reaction like "constructor" saved before
+  // reactions were checked can't break drawing the chat.
+  const grouped = Logic.groupReactions(m.reactions);
+  if (grouped.length && !m.deleted) {
     const row = document.createElement("div");
     row.className = "reaction-row";
-    const counts = {};
-    for (const who of reactions) (counts[m.reactions[who]] ||= []).push(who);
-    for (const emoji of Object.keys(counts)) {
+    for (const [emoji, who] of grouped) {
       const chip = document.createElement("button");
-      chip.className = "chip" + (counts[emoji].indexOf(me.username) !== -1 ? " mine" : "");
-      chip.textContent = counts[emoji].length > 1 ? `${emoji} ${counts[emoji].length}` : emoji;
-      chip.title = counts[emoji].map((n) => (n === me.username ? "You" : shortName(n))).join(", ");
-      chip.setAttribute("aria-label", `${Polish.emojiName(emoji) || emoji} reaction from ${chip.title}${counts[emoji].indexOf(me.username) !== -1 ? ". Tap to remove yours" : ". Tap to add yours"}`);
+      chip.className = "chip" + (who.indexOf(me.username) !== -1 ? " mine" : "");
+      chip.textContent = who.length > 1 ? `${emoji} ${who.length}` : emoji;
+      chip.title = who.map((n) => (n === me.username ? "You" : shortName(n))).join(", ");
+      chip.setAttribute("aria-label", `${Polish.emojiName(emoji) || emoji} reaction from ${chip.title}${who.indexOf(me.username) !== -1 ? ". Tap to remove yours" : ". Tap to add yours"}`);
       chip.onclick = (e) => { e.stopPropagation(); react(id, m.mid, emoji); };
       row.appendChild(chip);
     }
@@ -2273,7 +2323,7 @@ async function saveFile(f) {
   if (!url) return toast("This file is no longer saved in this browser.");
   const a = document.createElement("a");
   a.href = url;
-  a.download = f.name;
+  a.download = Logic.cleanName(f.name, 200) || "file";
   document.body.appendChild(a);
   a.click();
   a.remove();
@@ -2909,7 +2959,11 @@ async function handleCall(from, p, ts) {
     conn.boost(60000);
     showCallScreen(p.video ? "Incoming video call" : "Incoming voice call", true);
     startRinging(true);
-    if (!(chats[from] && chats[from].muted)) Push.showLocal(`${shortName(from)} is calling`, p.video ? "Video call" : "Voice call", from, true);
+    if (!(chats[from] && chats[from].muted)) {
+      // Settings → Notifications "Nothing", or a locked chat: don't say who.
+      const n = Logic.callNotice(Polish.notifyMode(), chats[from] && chats[from].locked, shortName(from), !!p.video);
+      Push.showLocal(n.title, n.body, from, true);
+    }
     setTimeout(() => { if (call.state === "ringing" && call.id === p.callId) endCall(false, "Missed call"); }, 45000);
     return;
   }
@@ -3370,10 +3424,11 @@ async function importHistory(all, quiet) {
     const mine = env.from === me.username;
     let p;
     try { p = await E2E.decrypt(me, await getKey(mine ? env.to : env.from), env.body); } catch { continue; }
+    if (p.gid !== undefined && !Logic.cleanGid(p.gid)) continue;
     if (p.kind === "group") {
       if (!mine) handleGroupEvent(env.from, p, env.ts);
       else if (p.op !== "leave" && p.op !== "join-request" && p.gid && !chats["g:" + p.gid]) {
-        chats["g:" + p.gid] = { type: "group", name: String(p.name || "Group").slice(0, 60), members: cleanMembers(p.members), admins: cleanMembers(p.admins), last: env.ts, unread: 0, preview: "" };
+        chats["g:" + p.gid] = { type: "group", name: Logic.cleanName(p.name, 60) || "Group", members: cleanMembers(p.members), admins: cleanMembers(p.admins), last: env.ts, unread: 0, preview: "" };
         saveChats();
       }
       continue;
@@ -3387,14 +3442,17 @@ async function importHistory(all, quiet) {
     }
     if (CHAT_KINDS.indexOf(p.kind) === -1) continue;
     const id = p.gid ? "g:" + p.gid : mine ? env.to : env.from;
+    const mid = Logic.cleanId(p.mid);
+    const fileInfo = p.kind === "file" ? cleanFileInfo(p) : null;
+    if (!mid || (p.kind === "file" && !fileInfo)) continue;
     const l = listFor(id);
-    if (l.mids.has(p.mid)) continue;
+    if (l.mids.has(mid)) continue;
     ensureChat(id);
-    const m = Object.assign({ mid: p.mid, from: env.from, mine, text: String(p.text || "").slice(0, 8000), ts: env.ts }, cleanExtras(p));
+    const m = Object.assign({ mid, from: env.from, mine, text: String(p.text || "").slice(0, 8000), ts: env.ts }, cleanExtras(p));
     if (mine) m.status = "sent";
     if (p.kind === "file") {
       const big = BigFile.cleanBig(p.big);
-      m.file = { fid: String(p.fid), name: String(p.name || "file").slice(0, 200), type: String(p.type || ""), size: Number(p.size) || 0, n: Number(p.n) || 1, voice: !!p.voice, missing: !big };
+      m.file = { fid: fileInfo.fid, name: fileInfo.name, type: fileInfo.type, size: fileInfo.size, n: fileInfo.n, voice: fileInfo.voice, missing: !big };
       if (big) m.file.big = big;
     }
     l.added.push(m);
@@ -4054,7 +4112,9 @@ $("screen-btn").onclick = toggleScreen;
 
 $("safety-btn").onclick = async () => {
   if (!active || isGroup(active)) return;
-  $("safety-peer").textContent = chatTitle(active);
+  // Only the @username, which can't be faked: a display name can say
+  // anything, including someone else's name and handle.
+  $("safety-peer").textContent = "@" + active;
   $("safety-code").textContent = await E2E.safetyCode(me.ecdhPub, await getKey(active));
   openDialog($("safety-dialog"));
 };
@@ -5497,10 +5557,10 @@ async function fetchBig(id, mid, userAsked) {
   };
   try {
     if (f.size <= BigFile.INLINE_MAX) {
-      const blob = await BigFile.fetchAll({ conn, base: Relays.get(), big: f.big, type: f.type, onProgress: progress });
+      const blob = await checkedPicture(await BigFile.fetchAll({ conn, base: Relays.get(), big: f.big, type: f.type, onProgress: progress }));
       await files.put(f.fid, blob);
       bigState.delete(f.big.bid);
-      patchMessage(id, mid, { file: Object.assign({}, f, { ready: true }) });
+      patchMessage(id, mid, { file: fileReady(f, blob) });
     } else {
       const how = await BigFile.save({ conn, base: Relays.get(), big: f.big, name: f.name, type: f.type, onProgress: progress });
       bigState.delete(f.big.bid);
