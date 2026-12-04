@@ -36,6 +36,7 @@ export const FONTS = [
 
 export const BUBBLES = [
   ["round", "Round"], ["soft", "Soft corners"], ["pill", "Pill"], ["square", "Square"], ["leaf", "Leaf"], ["outline", "Outline"],
+  ["tail", "Speech tail"], ["glossy", "Glossy"], ["comic", "Comic"], ["cloud", "Cloud"],
 ];
 
 const g = (c1, c2, angle = 135, text = "#ffffff") => ({ type: "gradient", c1, c2, angle, text });

@@ -84,6 +84,7 @@
           <button id="browser-btn" hidden>Web viewer</button>
           <button id="saved-btn">⭐ Saved messages</button>
           <button id="starred-btn">Starred messages</button>
+          <button id="later-btn">🔖 Read later</button>
           <button id="calls-btn">Call history</button>
           <button id="services-btn">🖥️ My services</button>
           <button id="vr-btn">🥽 VR &amp; Loft</button>
@@ -290,11 +291,16 @@
       <select id="set-contrast"><option value="auto">Match my device</option><option value="high">On</option><option value="off">Off</option></select>
     </label>
     <label class="setting"><span>Swipe gestures (swipe a message right to reply, a chat left to archive or right to mark read)</span><input type="checkbox" id="set-swipe"></label>
+    <label class="setting"><span>Double-tap a message to react with your top reaction</span><input type="checkbox" id="set-doubletap"></label>
+    <label class="setting"><span>Emoji suggestions when typing :name (like :smile)</span><input type="checkbox" id="set-emojicomplete"></label>
+    <label class="setting"><span>Celebrate words like "congrats" and "happy birthday" with a little animation (only on your screen)</span><input type="checkbox" id="set-wordfx"></label>
+    <label class="setting"><span>Link cards made from the address alone, with warnings for tricky links (nothing is fetched)</span><input type="checkbox" id="set-linkcards"></label>
     <label class="setting"><span>Quick replies (type / in a chat to use them)</span><button type="button" id="quick-btn" class="ghost small">Edit</button></label>
     <label class="setting"><span>Let people see when I've read their messages</span><input type="checkbox" id="set-receipts"></label>
     <label class="setting"><span>Let people see when I'm typing</span><input type="checkbox" id="set-typing"></label>
     <label class="setting"><span>Notifications</span><button type="button" id="notify-btn" class="ghost small">Turn on</button></label>
     <label class="setting"><span>Save a copy of all my chats</span><button type="button" id="export-btn" class="ghost small">Export</button></label>
+    <label class="setting"><span>Storage: see and free up downloaded photos and files</span><button type="button" id="storage-btn" class="ghost small">Manage</button></label>
     <label class="setting"><span>Get my old messages from the server (for a new browser)</span><button type="button" id="history-btn" class="ghost small">Download</button></label>
     <label class="setting"><span>Change my username (once a month)</span><button type="button" id="rename-btn" class="ghost small">Change</button></label>
     <h3 class="settings-head">Look</h3>
@@ -442,17 +448,6 @@
     <h2>Forward to…</h2>
     <div id="forward-list" class="forward-list"></div>
     <div class="row"><button type="button" id="forward-cancel" class="ghost">Cancel</button><button type="button" id="forward-send" class="primary">Forward</button></div>
-  </dialog>
-
-  <dialog id="media-dialog" class="media-dialog">
-    <h2>Shared in <span id="media-title"></span></h2>
-    <h3 class="settings-head">Photos and videos</h3>
-    <div id="media-photos" class="media-grid"></div>
-    <h3 class="settings-head">Files</h3>
-    <div id="media-files" class="media-list"></div>
-    <h3 class="settings-head">Links</h3>
-    <div id="media-links" class="media-list"></div>
-    <button type="button" id="media-close" class="primary">Close</button>
   </dialog>
 
   <div id="lock" class="lock" hidden>

@@ -22,6 +22,8 @@ import * as Powerups from "./powerups.js";
 import * as Folders from "./folders.js";
 import { openPicker, pickerOpen } from "./palette.js";
 import * as Polish from "./polish.js";
+import * as Tools from "./chattools.js";
+import * as Stickers from "./stickers.js";
 
 window.FM_LOADED = true;
 
@@ -485,6 +487,7 @@ function receiveMessage(id, env, p) {
   addMessage(id, m);
   if (!isBroadcast(id)) queueReceipt(id, m.mid, env.from);
   if (m.effect) playEffect(m.effect);
+  else if (active === id && !document.hidden) { const fx = Tools.wordEffect(m.text); if (fx) playEffect(fx); }
   if (!p.silent) notify(id, isGroup(id) ? `${shortName(env.from)} in ${chatTitle(id)}` : chatTitle(id), previewText(m), mentioned);
 }
 
@@ -764,6 +767,7 @@ let pendingSend = null; // { silent } or { effect } from the send button's menu
 function sendText(id, text, extra) {
   const m = newOutgoing(id, Object.assign({ text }, extra));
   if (m.effect) playEffect(m.effect);
+  else { const fx = Tools.wordEffect(text); if (fx) playEffect(fx); }
   clearDraft();
   const link = text.match(LINK);
   // A preview is fetched by the home server, once, and sent inside the
@@ -1421,6 +1425,7 @@ function renderMessage(id, m) {
       bubble.appendChild(t);
     }
     if (m.preview) bubble.appendChild(previewCard(m.preview));
+    else { const cards = Tools.linkCards(m); if (cards) bubble.appendChild(cards); }
   }
   li.appendChild(bubble);
   const reactions = m.reactions && Object.keys(m.reactions);
@@ -1434,6 +1439,7 @@ function renderMessage(id, m) {
       chip.className = "chip" + (counts[emoji].indexOf(me.username) !== -1 ? " mine" : "");
       chip.textContent = counts[emoji].length > 1 ? `${emoji} ${counts[emoji].length}` : emoji;
       chip.title = counts[emoji].map((n) => (n === me.username ? "You" : shortName(n))).join(", ");
+      chip.setAttribute("aria-label", `${Polish.emojiName(emoji) || emoji} reaction from ${chip.title}${counts[emoji].indexOf(me.username) !== -1 ? ". Tap to remove yours" : ". Tap to add yours"}`);
       chip.onclick = (e) => { e.stopPropagation(); react(id, m.mid, emoji); };
       row.appendChild(chip);
     }
@@ -1461,7 +1467,8 @@ function renderMessage(id, m) {
   if (!m.deleted) {
     bubble.tabIndex = 0; // keyboard and TV remotes reach messages; Enter opens the menu (adapt.js)
     bubble.onclick = (e) => {
-      if (e.target.closest("a, audio, video, canvas, button")) return;
+      if (e.target.closest("a, audio, video, canvas, button, .spoiler:not(.shown)")) return;
+      if (Tools.bubbleTap(id, m, e)) return;
       openMessageMenu(id, m.mid, e);
     };
   }
@@ -1519,7 +1526,8 @@ function renderPoll(id, m, bubble) {
     const label = document.createElement("span");
     label.textContent = (mine.indexOf(i) !== -1 ? "✓ " : "") + opt;
     const n = document.createElement("small");
-    n.textContent = `${counts[i]}`;
+    n.textContent = total ? `${counts[i]} · ${pct}%` : `${counts[i]}`;
+    b.setAttribute("aria-label", `${opt}: ${counts[i]} ${counts[i] === 1 ? "vote" : "votes"}, ${pct} percent${mine.indexOf(i) !== -1 ? ", your choice" : ""}`);
     b.title = voters.filter((v) => votes[v].indexOf(i) !== -1).map((v) => (v === me.username ? "You" : shortName(v))).join(", ");
     b.append(label, n);
     b.onclick = (e) => { e.stopPropagation(); vote(id, m, i); };
@@ -1528,6 +1536,14 @@ function renderPoll(id, m, bubble) {
   const foot = document.createElement("small");
   foot.textContent = `${total} ${total === 1 ? "vote" : "votes"}${p.multi ? " · pick any" : ""}${quiz ? (answered ? (mine[0] === p.quiz ? " · ✅ You got it right!" : " · ❌ Not quite") : " · Quiz: one right answer") : ""}`;
   box.appendChild(foot);
+  if (total) {
+    const see = document.createElement("button");
+    see.type = "button";
+    see.className = "link poll-voters";
+    see.textContent = "See votes";
+    see.onclick = (e) => { e.stopPropagation(); Tools.pollVoters(p); };
+    box.appendChild(see);
+  }
   bubble.appendChild(box);
 }
 
@@ -1788,6 +1804,7 @@ function openMessageMenu(id, mid, e) {
   if (!m.deleted && m.status !== "scheduled") add("Forward", () => openForward(id, m));
   if (m.mine) add("ℹ️ Message info", () => messageInfo(id, m));
   add("⏰ Remind me", () => remindMenu(id, m));
+  add(Tools.isLater(id, mid) ? "🔖 Remove from Read later" : "🔖 Read later", () => Tools.toggleLater(id, m));
   add(m.starred ? "Unstar" : "⭐ Star", () => { patchMessage(id, mid, { starred: !m.starred }); toast(m.starred ? "Unstarred." : "Starred. Find it in ⋯ → Starred messages."); });
   if (canSend && m.status !== "scheduled") {
     const pinnedHere = chats[id] && chats[id].pinned === mid;
@@ -2116,7 +2133,7 @@ function mainChatMenu() {
     saveChats();
     if (c.locked) { closeChat(); toast("Locked. Find it in ⋯ → Locked chats."); } else renderChats();
   }]);
-  items.push(["Export this chat (text)", () => exportChatText(id)]);
+  items.push(["📤 Export this chat", () => Tools.exportChat(id)]);
   items.push([c.pinnedChat ? "Unpin chat" : "📌 Pin chat to the top", () => { c.pinnedChat = !c.pinnedChat; saveChats(); renderChats(); }]);
   items.push([c.archived ? "Unarchive chat" : "🗄 Archive chat", () => {
     c.archived = !c.archived;
@@ -2844,6 +2861,7 @@ function openProfile(name) {
   $("profile-pic-btn").hidden = $("profile-pic-remove").hidden = $("profile-save").hidden = !mine;
   $("profile-note").hidden = !mine;
   $("profile-error").textContent = "";
+  Tools.profileExtras(name);
   openDialog($("profile-dialog"));
 }
 
@@ -3144,6 +3162,7 @@ function openSettings() {
   fillLookControls();
   fillPrivacyControls();
   Polish.fillSettings();
+  Tools.fillSettings();
   openDialog($("settings-dialog"));
   updateLookPreview();
 }
@@ -3666,6 +3685,79 @@ Polish.init({
     updateTitle();
   },
 });
+// Gallery, export, storage, read later, emoji autocomplete, double-tap,
+// link cards, word effects and more shortcuts (chattools.js).
+Tools.init({
+  settings,
+  files,
+  gamepadMap: Adapt.gamepadMap,
+  me: () => me,
+  active: () => active,
+  chat: (id) => chats[id] || {},
+  chatIds: () => Object.keys(chats),
+  loadChat: (id) => loadChat(id),
+  saveChat: (id, list) => saveChat(id, list),
+  chatTitle: (id) => chatTitle(id),
+  shortName: (n) => shortName(n),
+  previewText: (m) => previewText(m),
+  blobUrl: (fid) => blobUrl(fid),
+  forget: (fids) => fids.forEach((fid) => { const u = blobUrls.get(fid); if (u) { blobUrls.delete(fid); try { URL.revokeObjectURL(u); } catch {} } }),
+  saveFile: (f) => saveFile(f),
+  download: (blob, name) => download(blob, name),
+  toast: (t) => toast(t),
+  appVisible: () => appVisible(),
+  openChat: (id) => openChat(id),
+  reopen: (id) => openChat(id),
+  openAt: (id, mid) => {
+    if (active !== id) { ensureChat(id); openChat(id); }
+    setTimeout(() => jumpTo(mid), 80);
+  },
+  openMenu: (id, mid, e) => { if (active === id) openMessageMenu(id, mid, e); },
+  react: (id, mid, emoji) => react(id, mid, emoji),
+  noteEmoji: (e) => Polish.noteEmoji(e),
+  composerChanged: () => composerChanged(),
+  editLast: () => {
+    const c = chats[active];
+    if (!c || c.left || c.blocked) return;
+    const last = loadChat(active).slice().reverse().find((m) => m.mine && !m.file && !m.deleted && !m.system && m.status !== "scheduled");
+    if (last) startEdit(active, last); else toast("Nothing of yours to edit here.");
+  },
+  toggleMute: (id) => {
+    const c = chats[id];
+    if (!c) return;
+    c.muted = !c.muted;
+    delete c.muteUntil;
+    saveChats();
+    renderChats();
+    renderHeader();
+    updateTitle();
+    toast(c.muted ? "Muted. Ctrl+Shift+M again to unmute." : "Notifications on for this chat.");
+  },
+  toggleArchive: (id) => {
+    const c = chats[id];
+    if (!c) return;
+    c.archived = !c.archived;
+    saveChats();
+    if (c.archived && active === id) closeChat(); else renderChats();
+    toast(c.archived ? "Archived." : "Moved back to your chats.");
+  },
+  starLast: () => {
+    const m = loadChat(active).filter((x) => !x.mine && !x.system && !x.deleted).pop() || loadChat(active).filter((x) => !x.system && !x.deleted).pop();
+    if (!m) return toast("Nothing to star yet.");
+    patchMessage(active, m.mid, { starred: !m.starred });
+    toast(m.starred ? "Unstarred." : "Starred. Find it in ⋯ → Starred messages.");
+  },
+  remindNow: (id, text) => {
+    toast("⏰ Reminder: " + text.slice(0, 140));
+    playTone((chats[id] && chats[id].tone) || settings.tone || "chime");
+    if (!document.hidden) return;
+    const mode = Polish.notifyMode();
+    const locked = chats[id] && chats[id].locked;
+    Push.showLocal("⏰ Reminder", mode === "none" || locked ? "You asked to be reminded about a message" : mode === "name" ? chatTitle(id) : text.slice(0, 120), id);
+  },
+});
+// Shortcut help (?) lists the new keys too, before the last few general ones.
+Powerups.SHORTCUTS.splice(Math.max(0, Powerups.SHORTCUTS.length - 3), 0, ...Tools.SHORTCUTS);
 $("backup-btn").onclick = downloadBackup;
 $("banner-backup-btn").onclick = downloadBackup;
 $("export-btn").onclick = exportChats;
@@ -3844,6 +3936,12 @@ function drawStickers(grid) {
     };
     grid.appendChild(b);
   }
+  // The Bean pack and text stickers, drawn on this device (stickers.js).
+  Stickers.drawPack(grid, (file) => {
+    if (!active) return;
+    $("emoji-panel").hidden = true;
+    sendFile(active, file, { sticker: true });
+  }, drawEmoji, toast);
   // Your own stickers, made from pictures.
   const mine = store.get("myStickers", []);
   for (const sid of mine) {
@@ -3863,8 +3961,11 @@ function drawStickers(grid) {
       const blob = await files.get("sticker:" + sid);
       if (!blob) return;
       $("emoji-panel").hidden = true;
-      sendFile(active, new File([blob], "sticker.webp", { type: blob.type || "image/webp" }), { sticker: true });
+      const type = blob.type || "image/webp";
+      sendFile(active, new File([blob], "sticker." + (type.split("/")[1] || "webp").replace("jpeg", "jpg"), { type }), { sticker: true });
     };
+    b.title = "Your sticker (right-click or long-press to delete)";
+    b.setAttribute("aria-label", "Your sticker");
     b.oncontextmenu = (ev) => {
       ev.preventDefault();
       if (!confirm("Delete this sticker?")) return;
@@ -3887,7 +3988,8 @@ $("sticker-file").onchange = async (e) => {
   const file = e.target.files[0];
   e.target.value = "";
   if (!file || !/^image\//.test(file.type)) return;
-  const blob = await Look.shrink(file, 320, "image/webp", 0.85);
+  // A small GIF is kept as it is, so it still moves.
+  const blob = file.type === "image/gif" && file.size <= 512 * 1024 ? file : await Look.shrink(file, 320, "image/webp", 0.85);
   const sid = uuid();
   await files.put("sticker:" + sid, blob);
   store.set("myStickers", store.get("myStickers", []).concat(sid).slice(-60));
@@ -4177,48 +4279,9 @@ function shareLocation() {
 // ---------- shared media in a chat ----------
 
 function openMedia(id) {
-  const list = loadChat(id).filter((m) => !m.deleted && !m.system);
-  const grid = $("media-photos");
-  const filesBox = $("media-files");
-  const links = $("media-links");
-  [grid, filesBox, links].forEach(clear);
-  for (const m of list.slice().reverse()) {
-    if (m.file && !m.file.once && !m.file.missing && /^(image|video)\//.test(m.file.type) && !m.file.sticker) {
-      const b = document.createElement("button");
-      b.className = "media-thumb";
-      blobUrl(m.file.fid).then((url) => {
-        if (!url) return b.remove();
-        const el = document.createElement(/^video/.test(m.file.type) ? "video" : "img");
-        el.src = url;
-        b.appendChild(el);
-      });
-      b.onclick = () => { closeDialog($("media-dialog")); jumpTo(m.mid); };
-      grid.appendChild(b);
-    } else if (m.file && !m.file.sticker && !m.file.once) {
-      const b = document.createElement("button");
-      b.className = "media-row";
-      b.textContent = (m.file.voice ? "🎤 Voice message" : "📎 " + m.file.name) + " · " + new Date(m.ts).toLocaleDateString();
-      b.onclick = () => { closeDialog($("media-dialog")); jumpTo(m.mid); };
-      filesBox.appendChild(b);
-    }
-    const found = (m.text || "").match(/\bhttps?:\/\/[^\s<>"']+[^\s<>"'.,;:!?)\]]/gi) || [];
-    for (const url of found) {
-      const a = document.createElement("a");
-      a.className = "media-row";
-      a.href = url;
-      a.target = "_blank";
-      a.rel = "noopener noreferrer nofollow";
-      a.textContent = url;
-      links.appendChild(a);
-    }
-  }
-  for (const [box, empty] of [[grid, "No photos or videos."], [filesBox, "No files."], [links, "No links."]]) {
-    if (!box.children.length) { const p = document.createElement("p"); p.className = "hint"; p.textContent = empty; box.appendChild(p); }
-  }
-  $("media-title").textContent = chatTitle(id);
-  openDialog($("media-dialog"));
+  // The gallery with filters (chattools.js).
+  return Tools.openGallery(id);
 }
-$("media-close").onclick = () => closeDialog($("media-dialog"));
 
 // ---------- online / last seen ----------
 
@@ -4568,6 +4631,8 @@ function openPalette() {
     { label: "New broadcast list", icon: "📢", run: () => openGroupDialog(null, "broadcast") },
     { label: "Saved messages", icon: "⭐", keywords: ["notes", "self"], run: () => { ensureChat(me.username); openChat(me.username); } },
     { label: "Starred messages", icon: "🌟", run: showStarred },
+    { label: "Read later", icon: "🔖", key: "Alt+L", keywords: ["bookmarks", "reminders", "saved for later"], run: () => Tools.openLater() },
+    { label: "Storage and downloaded files", icon: "💾", keywords: ["space", "cache", "free up", "disk", "media"], run: () => Tools.openStorage() },
     { label: "Call history", icon: "📞", keywords: ["calls", "missed"], run: showCalls },
     { label: "Settings", icon: "⚙️", keywords: ["preferences", "options", "privacy", "notifications"], run: openSettings },
     { label: dark ? "Switch to light theme" : "Switch to dark theme", icon: dark ? "☀️" : "🌙", keywords: ["theme", "dark mode", "light mode"], run: () => {
@@ -4596,7 +4661,8 @@ function openPalette() {
   if (active && !$("convo").hidden) {
     actions.unshift(
       { label: "Search in this chat", icon: "🔍", key: "Ctrl+F", run: () => { $("chat-search-bar").hidden = false; $("chat-search").focus(); } },
-      { label: "Photos, files and links in this chat", icon: "🖼️", keywords: ["media", "gallery", "shared"], run: () => openMedia(active) },
+      { label: "Photos, files and links in this chat", icon: "🖼️", key: "Alt+G", keywords: ["media", "gallery", "shared", "voice", "videos"], run: () => openMedia(active) },
+      { label: "Export this chat", icon: "📤", key: "Alt+E", keywords: ["save", "download", "html", "text", "backup"], run: () => Tools.exportChat(active) },
       { label: "Jump to a date in this chat", icon: "📅", run: () => jumpToDate(active) });
   }
   openPicker({
@@ -4679,7 +4745,8 @@ function remindMenu(id, m) {
     ["Pick a time…", 0],
   ];
   const go = (when) => {
-    if (!Relays.onPrimary()) return toast("Reminders need the home server, which isn't on right now.");
+    // Without the home server, remind on this device instead (while the app is open).
+    if (!Relays.onPrimary()) return Tools.remindHere(id, m, when);
     const what = m.text ? m.text.slice(0, 300) : previewText(m);
     ensureChat(me.username);
     sendSpecial(me.username, { text: `⏰ Reminder from ${chatTitle(id)}${m.from && !m.mine ? ` (${shortName(m.from)})` : ""}:\n${what}`, at: when, ts: when });
@@ -4729,16 +4796,6 @@ function jumpToDate(id) {
   const m = loadChat(id).find((x) => x.ts >= t);
   if (!m) return toast("No messages from then or later.");
   jumpTo(m.mid);
-}
-
-function exportChatText(id) {
-  const lines = [`${chatTitle(id)} — exported ${new Date().toLocaleString()}`, ""];
-  for (const m of loadChat(id)) {
-    if (m.deleted) continue;
-    const who = m.system ? "•" : m.mine ? "You" : shortName(m.from || id);
-    lines.push(`[${new Date(m.ts).toLocaleString()}] ${who}: ${m.system ? m.text : previewText(m) || ""}`);
-  }
-  download(new Blob([lines.join("\n")], { type: "text/plain" }), `${chatTitle(id).replace(/[^\w@ -]+/g, "").trim() || "chat"}.txt`);
 }
 
 // ---------- group photo and description ----------

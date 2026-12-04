@@ -66,7 +66,7 @@ export function initShortcuts(ctx) {
   });
 }
 
-const SHORTCUTS = [
+export const SHORTCUTS = [
   ["Ctrl / ⌘ + K", "Jump to a chat or action (command palette)"],
   ["Ctrl / ⌘ + N  or  Alt + N", "New chat"],
   ["Alt + ↑ / ↓", "Previous / next chat"],
