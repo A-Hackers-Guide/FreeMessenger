@@ -21,7 +21,20 @@ export const store = {
 
 // ---------- files (IndexedDB) ----------
 
+// Files also stay in memory: as a fallback when IndexedDB can't save them
+// ("pinned" until it does), and as a small cache of recent reads. The cache
+// used to keep every file ever opened for the whole session.
 const memory = new Map();
+const pinned = new Set();
+const CACHE_MAX = 24;
+function remember(id, value) {
+  memory.delete(id);
+  memory.set(id, value);
+  for (const k of memory.keys()) {
+    if (memory.size <= CACHE_MAX + pinned.size) break;
+    if (!pinned.has(k)) memory.delete(k);
+  }
+}
 let dbPromise = null;
 
 function db() {
@@ -54,21 +67,25 @@ function tx(mode, run) {
 
 export const files = {
   async put(id, blob) {
-    memory.set(id, blob);
-    await tx("readwrite", (s) => s.put(blob, id));
+    pinned.add(id);
+    remember(id, blob);
+    const saved = await tx("readwrite", (s) => s.put(blob, id));
+    if (saved !== undefined) pinned.delete(id); // safely in IndexedDB now
   },
   async get(id) {
-    if (memory.has(id)) return memory.get(id);
+    if (memory.has(id)) { const v = memory.get(id); remember(id, v); return v; }
     const blob = await tx("readonly", (s) => s.get(id));
-    if (blob) memory.set(id, blob);
+    if (blob) remember(id, blob);
     return blob || null;
   },
   async remove(id) {
     memory.delete(id);
+    pinned.delete(id);
     await tx("readwrite", (s) => s.delete(id));
   },
   async clearAll() {
     memory.clear();
+    pinned.clear();
     await tx("readwrite", (s) => s.clear());
   },
 };

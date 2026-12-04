@@ -24,6 +24,7 @@ import { openPicker, pickerOpen } from "./palette.js";
 import * as Polish from "./polish.js";
 import * as Tools from "./chattools.js";
 import * as Stickers from "./stickers.js";
+import * as Quality from "./quality.js";
 
 window.FM_LOADED = true;
 
@@ -699,9 +700,18 @@ function addMessage(id, m) {
   renderChats();
   if (active === id) {
     // Reading further up: stay there and count it on the jump-to-latest button.
-    const stay = !m.mine && !m.system && !Polish.nearBottom();
-    appendMessage(id, m, !stay);
+    const stay = !m.mine && !m.system && (!win.atEnd || !Polish.nearBottom());
+    if (win.atEnd) {
+      const list = $("messages");
+      const empty = list.querySelector(".empty-chat");
+      if (empty) empty.remove();
+      appendMessage(id, m, !stay);
+      if (!stay) trimRows("start");
+    } else if (m.mine) showLatest(false); // you sent something: go to the end to see it
     if (stay) Polish.noteIncoming();
+    if (!m.mine && !m.system && !document.hidden) Quality.announce(`${isGroup(id) && m.from ? shortName(m.from) : chatTitle(id)}: ${previewText(m) || ""}`);
+  } else if (!m.mine && !m.system && !document.hidden && !(c.muted || c.locked)) {
+    Quality.announce(`New message from ${isGroup(id) && m.from ? shortName(m.from) + " in " + chatTitle(id) : chatTitle(id)}`);
   }
   updateTitle();
 }
@@ -755,7 +765,7 @@ function newOutgoing(id, fields) {
   const c = chats[id];
   if (c && c.ttl) m.exp = now + c.ttl * 1000;
   if (draft.mode === "reply") {
-    m.reply = { mid: draft.mid, from: draft.from, text: draft.text.slice(0, 200) };
+    m.reply = { mid: draft.mid, from: draft.from, text: Quality.clip(draft.text, 200) };
   }
   return m;
 }
@@ -864,6 +874,7 @@ async function deliver(id, m) {
     patchMessage(id, m.mid, failed.length
       ? { status: "waiting", pendingTo: failed }
       : { status: m.status === "delivered" || m.status === "read" ? m.status : "sent", pendingTo: null });
+    if (failed.length) Quality.refreshNet();
   } finally {
     delivering.delete(m.mid);
   }
@@ -1058,6 +1069,8 @@ function renderChats() {
     li.className = "archive-row";
     const unread = archived.reduce((n, id) => n + (chats[id].unread || 0), 0);
     li.textContent = showArchived ? "← Back to chats" : `🗄 Archived (${archived.length})${unread ? ` · ${unread} unread` : ""}`;
+    li.tabIndex = 0;
+    li.setAttribute("role", "button");
     li.onclick = (e) => { e.stopPropagation(); showArchived = !showArchived; renderChats(); };
     ul.appendChild(li);
   }
@@ -1065,11 +1078,18 @@ function renderChats() {
     const li = document.createElement("li");
     li.className = "archive-row";
     li.textContent = "🔒 Locked chats · tap to hide them again";
+    li.tabIndex = 0;
+    li.setAttribute("role", "button");
     li.onclick = (e) => { e.stopPropagation(); showLocked = false; renderChats(); };
     ul.insertBefore(li, ul.firstChild);
   }
   for (const id of ids) ul.appendChild(chatRow(id));
-  $("contacts-empty").hidden = ids.length > 0 || showArchived || showLocked || chatFilter !== "all";
+  // Empty: say why, and what to do about it (quality.js).
+  $("contacts-empty").hidden = ids.length > 0 || showLocked;
+  if (!ids.length && !showLocked) {
+    const folder = chatFilter.slice(0, 2) === "f:" && Folders.get(chatFilter.slice(2));
+    Quality.emptyList($("contacts-empty"), { filter: chatFilter, folder: folder && folder.name, archived: showArchived });
+  }
   renderFolderChips();
   Stories.render();
 }
@@ -1127,13 +1147,15 @@ function chatRow(id, snippet) {
   li.className = id === active ? "active" : "";
   li.dataset.id = id;
   li.tabIndex = 0; // keyboard / TV remote can reach it; Enter opens it (adapt.js)
-  li.innerHTML = `<span class="avatar"></span><span class="meta"><strong></strong><small></small></span><span class="badge"></span>`;
+  li.innerHTML = `<span class="avatar" aria-hidden="true"></span><span class="meta"><strong></strong><small></small></span><span class="badge" aria-hidden="true"></span>`;
+  if (id === active && !snippet) li.setAttribute("aria-current", "true");
   const title = chatTitle(id);
   const avatar = li.querySelector(".avatar");
   fillAvatar(avatar, id);
   if (!isGroup(id)) refreshProfile(id);
   li.querySelector("strong").textContent = (c.pinnedChat && !snippet ? "📌 " : "") + title + (c.muted ? " 🔕" : "") + (c.blocked ? " (blocked)" : "");
   const small = li.querySelector("small");
+  small.dir = li.querySelector("strong").dir = "auto";
   if (!snippet && c.draft && id !== active) {
     small.textContent = "Draft: " + c.draft;
     small.classList.add("draft-preview");
@@ -1145,6 +1167,16 @@ function chatRow(id, snippet) {
     badge.textContent = (c.mentioned ? "@ " : "") + (c.unread || "");
     badge.setAttribute("aria-label", c.unread ? `${c.unread} unread${c.mentioned ? ", you were mentioned" : ""}` : "Marked unread");
   } else badge.remove();
+  // One clear sentence for screen readers instead of avatar letter + badge digits.
+  const said = [title];
+  if (!snippet) {
+    if (c.unread) said.push(`${c.unread} unread${c.mentioned ? ", you were mentioned" : ""}`);
+    else if (c.markedUnread) said.push("marked unread");
+    if (c.pinnedChat) said.push("pinned");
+    if (c.muted) said.push("muted");
+  }
+  said.push(small.textContent);
+  li.setAttribute("aria-label", said.filter(Boolean).join(". "));
   return li;
 }
 
@@ -1197,6 +1229,10 @@ function linkify(el, text) {
     a.textContent = match[1];
     a.target = "_blank";
     a.rel = "noopener noreferrer nofollow";
+    if (isOwnMessageLink(match[1])) {
+      const url = match[1];
+      a.onclick = (e) => { e.preventDefault(); e.stopPropagation(); openMessageLink(url.slice(url.indexOf("#"))); };
+    }
     el.appendChild(a);
     if (flags.proxy) {
       const v = document.createElement("button");
@@ -1216,7 +1252,8 @@ function linkify(el, text) {
 // a pattern written in the code would stop the whole app from loading there.
 let emojiRe = null;
 function emojiOnly(text) {
-  if (text.length > 24) return false;
+  // Up to a handful of emoji, counted as you see them (👨‍👩‍👧‍👦 is one, not eleven).
+  if (text.length > 80 || Quality.graphemes(text.replace(/\s+/g, "")) > 8) return false;
   try {
     emojiRe ||= [new RegExp("^(?:\\p{Extended_Pictographic}|\\p{Emoji_Component}|\\u200d|\\ufe0f|\\s)+$", "u"), new RegExp("\\p{Extended_Pictographic}", "u")];
     return emojiRe[0].test(text) && emojiRe[1].test(text);
@@ -1294,20 +1331,30 @@ function renderFile(id, m, bubble) {
   const isImage = /^image\//.test(f.type);
   const isVideo = /^video\//.test(f.type);
   const isAudio = f.voice || /^audio\//.test(f.type);
-  blobUrl(f.fid).then((url) => {
+  // Pictures get their place (and size) right away, so the list doesn't jump
+  // when they load; the file itself is only read from storage when the
+  // message scrolls near the screen.
+  let img = null;
+  if (isImage) {
+    img = document.createElement("img");
+    img.alt = f.name;
+    img.className = "lazy";
+    if (f.w && f.h) { img.width = f.w; img.height = f.h; }
+    box.appendChild(img);
+  }
+  Quality.whenVisible(box, () => blobUrl(f.fid).then((url) => {
     if (!url) { box.textContent = "This file is no longer saved in this browser."; return; }
+    shownFids.add(f.fid);
     if (isImage) {
-      const img = document.createElement("img");
       img.src = url;
-      img.alt = f.name;
-      img.loading = "lazy";
-      if (f.w && f.h) { img.width = f.w; img.height = f.h; }
+      img.dataset.fid = f.fid;
+      img.classList.remove("lazy");
       img.onclick = (e) => { e.stopPropagation(); openViewer(url, f.name); };
-      box.appendChild(img);
     } else if (isVideo && f.vnote) {
-      // Round video message: plays silently on a loop; tap for sound.
+      // Round video message: plays silently on a loop while it's on screen; tap for sound.
       const v = document.createElement("video");
       v.src = url;
+      v.dataset.fid = f.fid;
       v.className = "vnote";
       v.muted = true;
       v.loop = true;
@@ -1316,9 +1363,11 @@ function renderFile(id, m, bubble) {
       v.onclick = (e) => { e.stopPropagation(); v.muted = !v.muted; if (!v.muted) { v.currentTime = 0; v.play(); } };
       box.appendChild(v);
       box.classList.add("vnote-box");
+      Quality.pauseOffscreen(v);
     } else if (isVideo) {
       const v = document.createElement("video");
       v.src = url;
+      v.dataset.fid = f.fid;
       v.controls = true;
       v.preload = "metadata";
       v.setAttribute("playsinline", "");
@@ -1327,6 +1376,7 @@ function renderFile(id, m, bubble) {
     } else if (isAudio) {
       const a = document.createElement("audio");
       a.src = url;
+      a.dataset.fid = f.fid;
       a.controls = true;
       a.preload = "metadata";
       a.onclick = (e) => e.stopPropagation();
@@ -1337,17 +1387,20 @@ function renderFile(id, m, bubble) {
         const speed = document.createElement("button");
         speed.className = "speed";
         speed.textContent = "1×";
+        speed.setAttribute("aria-label", "Playback speed 1×");
         speed.onclick = (e) => {
           e.stopPropagation();
           const next = { 1: 1.5, 1.5: 2, 2: 1 }[a.playbackRate] || 1;
           a.playbackRate = next;
           speed.textContent = next + "×";
+          speed.setAttribute("aria-label", "Playback speed " + next + "×");
         };
         box.appendChild(speed);
       }
     } else {
       const a = document.createElement("a");
       a.href = url;
+      a.dataset.fid = f.fid;
       a.download = f.name;
       a.className = "file-card";
       a.innerHTML = `<span class="file-icon">📎</span><span class="file-meta"><strong></strong><small></small></span>`;
@@ -1356,13 +1409,28 @@ function renderFile(id, m, bubble) {
       a.onclick = (e) => e.stopPropagation();
       box.appendChild(a);
     }
+  }));
+}
+
+// Object URLs keep the whole file in memory until they're let go: the ones a
+// chat made are released when you leave it, and when its rows scroll out of
+// the drawn window (trimRows). Not while the photo viewer still shows one.
+const shownFids = new Set();
+function releaseUrls(fids) {
+  if (!$("viewer").hidden) return;
+  fids.forEach((fid) => {
+    const u = blobUrls.get(fid);
+    if (u) { blobUrls.delete(fid); try { URL.revokeObjectURL(u); } catch {} }
+    shownFids.delete(fid);
   });
 }
+function forgetMedia() { releaseUrls(Array.from(shownFids)); }
 
 function renderMessage(id, m) {
   const li = document.createElement("li");
   li.className = m.system ? "system" : m.mine ? "mine" : "theirs";
   li.dataset.mid = m.mid;
+  li.dataset.ts = m.ts;
   if (m.system) {
     const b = document.createElement("div");
     b.className = "bubble";
@@ -1397,6 +1465,7 @@ function renderMessage(id, m) {
     if (m.reply) {
       const q = document.createElement("div");
       q.className = "quote";
+      q.dir = "auto";
       const who = document.createElement("strong");
       who.textContent = m.reply.from === me.username ? "You" : shortName(m.reply.from);
       q.appendChild(who);
@@ -1420,6 +1489,7 @@ function renderMessage(id, m) {
     if (m.text) {
       const t = document.createElement("div");
       t.className = "text";
+      t.dir = "auto"; // Arabic, Hebrew… lines start on the right
       if (!m.file && !m.reply && emojiOnly(m.text)) bubble.classList.add("jumbo");
       formatText(t, m.text);
       bubble.appendChild(t);
@@ -1472,6 +1542,7 @@ function renderMessage(id, m) {
       openMessageMenu(id, m.mid, e);
     };
   }
+  if (chatSearchQ && id === active && chatHits.indexOf(m.mid) !== -1) markHit(li);
   return li;
 }
 
@@ -1561,20 +1632,173 @@ function vote(id, m, i) {
   sendControlToChat(id, { kind: "vote", mid: m.mid, choices: mine });
 }
 
+function daySeparator(ts) {
+  const sep = document.createElement("li");
+  sep.className = "day";
+  sep.textContent = dayLabel(ts);
+  return sep;
+}
+
 function appendMessage(id, m, scroll) {
   const list = $("messages");
   const key = dayKey(m.ts);
   if (list.dataset.day !== key) {
     list.dataset.day = key;
-    const sep = document.createElement("li");
-    sep.className = "day";
-    sep.textContent = dayLabel(m.ts);
-    list.appendChild(sep);
+    list.appendChild(daySeparator(m.ts));
   }
   const li = renderMessage(id, m);
   list.appendChild(li);
   if (scroll) li.scrollIntoView(false);
 }
+
+// ---------- the message list draws a window of the chat ----------
+//
+// A chat can hold thousands of messages. Drawing them all at once took
+// seconds and kept ~10 page elements per message alive, so the list shows a
+// window instead: the latest WINDOW messages when a chat opens, older ones as
+// you scroll up, newer ones as you scroll back down (after a jump back in
+// time). At most MAX_ROWS messages stay in the page; the far end is dropped.
+// Which messages are drawn is read from the page itself (first and last
+// data-mid), so edits, deletions and history trimming can't make it drift.
+const WINDOW = 100;
+const PAGE = 80;
+const MAX_ROWS = 320;
+const win = { atStart: true, atEnd: true, busy: false };
+
+function rowAt(list, fromEnd) {
+  for (let el = fromEnd ? list.lastElementChild : list.firstElementChild; el; el = fromEnd ? el.previousElementSibling : el.nextElementSibling) {
+    if (el.dataset && el.dataset.mid) return el;
+  }
+  return null;
+}
+
+// Draws history[from..to) in place of whatever was there.
+function renderWindow(id, history, from, to) {
+  const list = $("messages");
+  list.setAttribute("aria-busy", "true");
+  Quality.resetLazy();
+  clear(list);
+  delete list.dataset.day;
+  for (let i = from; i < to; i++) appendMessage(id, history[i], false);
+  win.atStart = from <= 0;
+  win.atEnd = to >= history.length;
+  list.removeAttribute("aria-busy");
+  if (!history.length) Quality.emptyChat(list, { saved: id === me.username, group: isGroup(id), broadcast: isBroadcast(id), name: chatTitle(id) });
+}
+
+// Keeps the element the reader is looking at in the same place on screen
+// while rows are added or removed above it.
+function keepInPlace(anchor, change) {
+  const list = $("messages");
+  const before = anchor ? anchor.getBoundingClientRect().top : 0;
+  change();
+  if (anchor && anchor.isConnected) list.scrollTop += anchor.getBoundingClientRect().top - before;
+}
+
+function loadOlder() {
+  const list = $("messages");
+  if (!active || win.atStart || win.busy) return false;
+  const first = rowAt(list, false);
+  if (!first) return false;
+  const history = loadChat(active);
+  const idx = history.findIndex((m) => m.mid === first.dataset.mid);
+  if (idx <= 0) { win.atStart = true; return false; }
+  win.busy = true;
+  const from = Math.max(0, idx - PAGE);
+  const frag = document.createDocumentFragment();
+  let day = null;
+  for (let i = from; i < idx; i++) {
+    const m = history[i];
+    if (dayKey(m.ts) !== day) { day = dayKey(m.ts); frag.appendChild(daySeparator(m.ts)); }
+    frag.appendChild(renderMessage(active, m));
+  }
+  keepInPlace(first, () => {
+    // The old top separator was for history[idx]'s day; the new rows already have one if they end on it.
+    const top = list.firstElementChild;
+    if (top && top.classList.contains("day") && !top.classList.contains("unread-line") && day === dayKey(history[idx].ts)) top.remove();
+    list.insertBefore(frag, list.firstElementChild);
+    trimRows("end");
+  });
+  win.atStart = from === 0;
+  win.busy = false;
+  return true;
+}
+
+function loadNewer() {
+  const list = $("messages");
+  if (!active || win.atEnd || win.busy) return false;
+  const last = rowAt(list, true);
+  if (!last) return false;
+  const history = loadChat(active);
+  const idx = history.findIndex((m) => m.mid === last.dataset.mid);
+  if (idx === -1 || idx >= history.length - 1) { win.atEnd = true; return false; }
+  win.busy = true;
+  const to = Math.min(history.length, idx + 1 + PAGE);
+  keepInPlace(last, () => {
+    for (let i = idx + 1; i < to; i++) appendMessage(active, history[i], false);
+    trimRows("start");
+  });
+  win.atEnd = to >= history.length;
+  win.busy = false;
+  return true;
+}
+
+// Drops rows from one end once more than MAX_ROWS are drawn.
+function trimRows(side) {
+  const list = $("messages");
+  let extra = list.querySelectorAll("li[data-mid]").length - MAX_ROWS;
+  if (extra <= 0) return;
+  const fromEnd = side === "end";
+  const gone = [];
+  while (extra > 0) {
+    const el = fromEnd ? list.lastElementChild : list.firstElementChild;
+    if (!el) break;
+    if (el.dataset.mid) extra--;
+    Array.prototype.forEach.call(el.querySelectorAll("[data-fid]"), (x) => gone.push(x.dataset.fid));
+    Quality.dropLazy(el);
+    el.remove();
+  }
+  if (gone.length) releaseUrls(gone);
+  // No separator left dangling at the cut, and the top always says which day it is.
+  while (list.lastElementChild && !list.lastElementChild.dataset.mid) list.lastElementChild.remove();
+  if (fromEnd) {
+    win.atEnd = false;
+    const last = rowAt(list, true);
+    if (last) list.dataset.day = dayKey(Number(last.dataset.ts));
+  } else {
+    win.atStart = false;
+    while (list.firstElementChild && !list.firstElementChild.dataset.mid) list.firstElementChild.remove();
+    const first = rowAt(list, false);
+    if (first) list.insertBefore(daySeparator(Number(first.dataset.ts)), first);
+  }
+}
+
+// The latest message, drawing the end of the chat first if needed.
+function showLatest(smooth) {
+  const list = $("messages");
+  if (!active) return;
+  if (!win.atEnd) {
+    const history = loadChat(active);
+    renderWindow(active, history, Math.max(0, history.length - WINDOW), history.length);
+    smooth = false;
+  }
+  if (smooth && list.scrollTo && !Quality.reducedMotion()) list.scrollTo({ top: list.scrollHeight, behavior: "smooth" });
+  else list.scrollTop = list.scrollHeight;
+}
+
+let windowScrollQueued = false;
+$("messages").addEventListener("scroll", () => {
+  if (windowScrollQueued) return;
+  windowScrollQueued = true;
+  (window.requestAnimationFrame || setTimeout)(() => {
+    windowScrollQueued = false;
+    const list = $("messages");
+    if (!active || $("convo").hidden) return;
+    const margin = Math.max(600, list.clientHeight);
+    if (list.scrollTop < margin && !win.atStart) loadOlder();
+    else if (list.scrollHeight - list.scrollTop - list.clientHeight < margin && !win.atEnd) loadNewer();
+  });
+}, { passive: true });
 
 function rerenderMessage(id, m) {
   const el = document.querySelector(`#messages [data-mid="${m.mid}"]`);
@@ -1593,7 +1817,16 @@ function showSendProgress(mid, p) {
 }
 
 function jumpTo(mid) {
-  const el = document.querySelector(`#messages [data-mid="${mid}"]`);
+  let el = document.querySelector(`#messages [data-mid="${mid}"]`);
+  if (!el && active) {
+    // Not drawn right now: draw the part of the chat around it.
+    const history = loadChat(active);
+    const i = history.findIndex((m) => m.mid === mid);
+    if (i !== -1) {
+      renderWindow(active, history, Math.max(0, i - PAGE / 2), Math.min(history.length, i + PAGE / 2));
+      el = document.querySelector(`#messages [data-mid="${mid}"]`);
+    }
+  }
   if (!el) return toast("That message isn't saved here anymore.");
   el.scrollIntoView({ block: "center" });
   el.classList.add("flash");
@@ -1626,22 +1859,46 @@ function renderHeader() {
   renderTyping();
 }
 
+// The unsent text (and what it replies to) stays with each chat, also across
+// reloads: it's saved as you type, not only when you switch chats.
 function saveComposerDraft() {
   if (!active || !chats[active] || draft.mode === "edit") return;
+  const c = chats[active];
   const text = $("send-text").value;
-  if ((chats[active].draft || "") === text) return;
-  chats[active].draft = text || undefined;
+  const reply = draft.mode === "reply" && text.trim() ? { mid: draft.mid, from: draft.from, text: draft.text } : undefined;
+  if ((c.draft || "") === text && JSON.stringify(c.draftReply) === JSON.stringify(reply)) return;
+  c.draft = text || undefined;
+  c.draftReply = reply;
   saveChats();
+}
+let draftTimer = null;
+function saveDraftSoon() {
+  clearTimeout(draftTimer);
+  draftTimer = setTimeout(saveComposerDraft, 500);
+}
+function restoreReply(id, r) {
+  if (!r || !r.mid || !findMessage(id, r.mid)) return;
+  Object.assign(draft, { mode: "reply", mid: r.mid, from: r.from, text: String(r.text || "") });
+  $("draft-title").textContent = "Replying to " + (draft.from === me.username ? "yourself" : shortName(draft.from));
+  $("draft-text").textContent = draft.text;
+  $("draft-bar").hidden = false;
 }
 
 function openChat(id, opts = {}) {
   const scrollTop = $("messages").scrollTop;
   const unreadBefore = active === id ? 0 : (chats[id] && chats[id].unread) || 0;
+  // Redrawing the same chat in place: keep the same stretch of it on screen.
+  const sameChat = active === id && opts.keepScroll;
+  const keepFirst = sameChat && rowAt($("messages"), false);
+  const keepLast = sameChat && !win.atEnd && rowAt($("messages"), true);
   if (active !== id) {
     saveComposerDraft();
     clearDraft();
+    forgetMedia();
+    if (chatSearchQ || !$("chat-search-bar").hidden) { $("chat-search").value = ""; chatSearchQ = ""; chatHits = []; $("chat-search-count").textContent = ""; $("chat-search-bar").hidden = true; }
     $("send-text").value = (chats[id] && chats[id].draft) || "";
     composerChanged();
+    if (chats[id] && chats[id].draftReply && !(chats[id].left || chats[id].blocked)) restoreReply(id, chats[id].draftReply);
   }
   active = id;
   ensureChat(id);
@@ -1651,25 +1908,45 @@ function openChat(id, opts = {}) {
   saveChats();
   $("empty").hidden = true;
   $("convo").hidden = false;
+  // On phones the chat pane only shows with this class: set it before drawing
+  // and scrolling, or the list (still hidden) can't scroll to the latest
+  // message and the chat opens at the top of what's drawn.
+  document.body.classList.add("in-convo");
   renderHeader();
   applyChatLook(id);
   if (!isGroup(id) && !isBroadcast(id) && id !== me.username) { refreshProfile(id); refreshPresence(); }
   const list = $("messages");
-  clear(list);
-  delete list.dataset.day;
   const history = loadChat(id);
-  for (const m of history) appendMessage(id, m, false);
-  Polish.resetUnseen();
   // The first unread message from someone else gets an "N unread" line above it.
   let firstUnread = null;
+  let firstUnreadAt = -1;
   for (let i = history.length - 1, n = 0; i >= 0 && n < unreadBefore; i--) {
-    if (!history[i].mine && !history[i].system) { n++; firstUnread = history[i].mid; }
+    if (!history[i].mine && !history[i].system) { n++; firstUnread = history[i].mid; firstUnreadAt = i; }
   }
+  // Which stretch of the chat to draw (see renderWindow).
+  let from = Math.max(0, history.length - WINDOW);
+  let to = history.length;
+  const at = (mid) => (mid ? history.findIndex((m) => m.mid === mid) : -1);
+  if (keepFirst) {
+    let a = at(keepFirst.dataset.mid);
+    if (a === -1) { const ts = Number(keepFirst.dataset.ts); a = history.findIndex((m) => m.ts >= ts); }
+    const b = keepLast ? at(keepLast.dataset.mid) : -1;
+    if (a !== -1) { from = a; to = b !== -1 && b >= a ? b + 1 : history.length; }
+  } else if (opts.highlight && at(opts.highlight) !== -1 && at(opts.highlight) < from) {
+    const i = at(opts.highlight);
+    from = Math.max(0, i - PAGE / 2);
+    to = Math.min(history.length, i + PAGE / 2);
+  } else if (firstUnread && unreadBefore > 2 && firstUnreadAt < from + 10) {
+    // Lots unread: start a little above the first one; newer ones load as you read down.
+    from = Math.max(0, firstUnreadAt - 20);
+    to = Math.min(history.length, Math.max(from + WINDOW, firstUnreadAt + 40));
+  }
+  renderWindow(id, history, from, to);
+  Polish.resetUnseen();
   if (opts.keepScroll) list.scrollTop = scrollTop;
   else if (opts.highlight) jumpTo(opts.highlight);
   else if (firstUnread && unreadBefore > 2 && Polish.markUnread(list, firstUnread, unreadBefore)) {}
   else if (list.lastElementChild) list.lastElementChild.scrollIntoView(false);
-  document.body.classList.add("in-convo");
   closeSearch();
   renderChats();
   updateTitle();
@@ -1691,6 +1968,22 @@ function closeChat() {
 function setConnected(on, mode) {
   $("conn").className = "dot " + (on ? "on" : "off");
   $("conn").title = !on ? "Reconnecting…" : mode === "http" ? "Connected (compatibility mode for this network)" : "Connected";
+  $("conn").setAttribute("aria-label", $("conn").title);
+  $("conn").setAttribute("role", "img");
+  Quality.net(on);
+}
+
+// Messages of yours still waiting to go out (shown on the offline banner).
+function waitingCount() {
+  let n = 0;
+  for (const id of Object.keys(chats)) for (const m of loadChat(id)) if (m.mine && (m.status === "sending" || m.status === "waiting")) n++;
+  return n;
+}
+// "Try now" on the banner, and the browser saying the network is back.
+function reconnectNow() {
+  if (!me || switching || online()) return;
+  switching = true;
+  connect().catch(() => {}).then(() => { switching = false; });
 }
 
 function updateTitle() {
@@ -1723,26 +2016,38 @@ function notify(id, title, body, mentioned) {
   if (!document.hidden) return;
   const mode = Polish.notifyMode();
   if ((chats[id] && chats[id].locked) || mode === "none") return Push.showLocal("FreeMessenger", "New message", id);
-  Push.showLocal((mentioned ? "@ " : "") + title, mode === "name" ? "New message" : String(body).slice(0, 120), id);
+  Push.showLocal((mentioned ? "@ " : "") + title, mode === "name" ? "New message" : Quality.clip(String(body), 120), id);
 }
 
 // ---------- notification sounds (made with WebAudio, no sound files) ----------
 
-const TONES = [["pop", "Pop"], ["chime", "Chime"], ["bloop", "Bloop"], ["bell", "Bell"], ["none", "No sound"]];
+const TONES = [["pop", "Pop"], ["chime", "Chime"], ["bloop", "Bloop"], ["bell", "Bell"], ["ping", "Ping"], ["drop", "Water drop"],
+  ["marimba", "Marimba"], ["knock", "Knock knock"], ["rise", "Rising"], ["twinkle", "Twinkle"], ["none", "No sound"]];
+// [frequency, start, length] per note; a second frequency slides to it.
+const TONE_NOTES = {
+  pop: [[880, 0, 0.08]], chime: [[660, 0, 0.18], [990, 0.12, 0.25]], bloop: [[300, 0, 0.12], [520, 0.08, 0.14]], bell: [[1320, 0, 0.6], [1980, 0, 0.4]],
+  ping: [[1760, 0, 0.22]], drop: [[1200, 0, 0.12, 420]], marimba: [[523, 0, 0.16], [784, 0.09, 0.2]], knock: [[180, 0, 0.06], [180, 0.14, 0.06]],
+  rise: [[440, 0, 0.1], [554, 0.08, 0.1], [659, 0.16, 0.18]], twinkle: [[1568, 0, 0.1], [2093, 0.07, 0.1], [2637, 0.14, 0.16]],
+};
+const TONE_WAVE = { bell: "sine", ping: "sine", drop: "sine", marimba: "sine", knock: "square" };
+const toneLabel = (k) => (TONES.find((t) => t[0] === k) || TONES[0])[1];
 let toneCtx = null;
 let lastTone = 0;
-function playTone(name) {
-  if (name === "none" || Date.now() - lastTone < 1500) return;
+// preview: played on purpose (a sound picker), so not held back by the 1.5 s gap.
+function playTone(name, preview) {
+  if (name === "none" || (!preview && Date.now() - lastTone < 1500)) return;
   lastTone = Date.now();
   try {
     toneCtx ||= new AudioCtx();
     const c = toneCtx;
-    const notes = { pop: [[880, 0, 0.08]], chime: [[660, 0, 0.18], [990, 0.12, 0.25]], bloop: [[300, 0, 0.12], [520, 0.08, 0.14]], bell: [[1320, 0, 0.6], [1980, 0, 0.4]] }[name] || [[880, 0, 0.08]];
-    for (const [f, start, len] of notes) {
+    if (c.state === "suspended" && c.resume) c.resume();
+    const notes = TONE_NOTES[name] || TONE_NOTES.pop;
+    for (const [f, start, len, to] of notes) {
       const o = c.createOscillator();
       const g = c.createGain();
-      o.type = name === "bell" ? "sine" : "triangle";
-      o.frequency.value = f;
+      o.type = TONE_WAVE[name] || "triangle";
+      if (to) { o.frequency.setValueAtTime(f, c.currentTime + start); o.frequency.exponentialRampToValueAtTime(to, c.currentTime + start + len); }
+      else o.frequency.value = f;
       g.gain.setValueAtTime(0.0001, c.currentTime + start);
       g.gain.exponentialRampToValueAtTime(0.18, c.currentTime + start + 0.01);
       g.gain.exponentialRampToValueAtTime(0.0001, c.currentTime + start + len);
@@ -1800,6 +2105,7 @@ function openMessageMenu(id, mid, e) {
     startReply(m.from, m);
   });
   if (m.text) add("Copy text", () => copyText(m.text).then(() => toast("Copied.")));
+  if (!m.deleted && m.status !== "scheduled") add("🔗 Copy link", () => copyText(messageLink(id, mid)).then(() => toast("Link copied. It opens this message on devices that have this chat.")));
   if (m.text && Powerups.canSpeak()) add("🔊 Read aloud", () => Powerups.speak(m.text));
   if (!m.deleted && m.status !== "scheduled") add("Forward", () => openForward(id, m));
   if (m.mine) add("ℹ️ Message info", () => messageInfo(id, m));
@@ -1904,8 +2210,8 @@ function submitMessage() {
   if (draft.mode === "edit") {
     const m = findMessage(active, draft.mid);
     if (m && text && text !== m.text) {
-      patchMessage(active, draft.mid, Polish.editPatch(m, text.slice(0, 8000), Date.now()));
-      sendControlToChat(active, { kind: "edit", mid: draft.mid, text: text.slice(0, 8000) });
+      patchMessage(active, draft.mid, Polish.editPatch(m, Quality.clip(text, 8000), Date.now()));
+      sendControlToChat(active, { kind: "edit", mid: draft.mid, text: Quality.clip(text, 8000) });
     }
     $("send-text").value = "";
     clearDraft();
@@ -1914,15 +2220,15 @@ function submitMessage() {
   if (!text) return;
   const cmd = text[0] === "/" ? Polish.runSlash(text) : null;
   if (cmd && cmd.handled) {
-    if (!cmd.keep) { $("send-text").value = ""; if (chats[active]) chats[active].draft = undefined; }
+    if (!cmd.keep) { $("send-text").value = ""; if (chats[active]) chats[active].draft = chats[active].draftReply = undefined; }
     $("mention-list").hidden = true;
     composerChanged();
     return;
   }
   const out = cmd && cmd.text ? cmd.text : text;
   $("send-text").value = "";
-  if (chats[active]) chats[active].draft = undefined;
-  sendText(active, out.slice(0, 8000), pendingSend);
+  if (chats[active]) chats[active].draft = chats[active].draftReply = undefined;
+  sendText(active, Quality.clip(out, 8000), pendingSend);
   pendingSend = null;
   composerChanged();
 }
@@ -1983,6 +2289,7 @@ function sendFiles(list) {
   const c = chats[active];
   if (c && (c.left || c.blocked)) return;
   const id = active;
+  if (list.length > 10) toast(`Sending the first 10 of ${list.length} files.`);
   // One after another, so they arrive in the order they were picked.
   Array.prototype.slice.call(list, 0, 10).reduce((done, f) => done.then(() => sendFile(id, f)), Promise.resolve());
 }
@@ -2032,6 +2339,7 @@ function runSearch() {
     if (chatTitle(id).toLowerCase().indexOf(q) !== -1 || id.indexOf(q) !== -1) {
       const li = chatRow(id);
       li.dataset.id = id;
+      Quality.markText(li.querySelector("strong"), q);
       results.appendChild(li);
       count++;
     }
@@ -2046,9 +2354,11 @@ function runSearch() {
       if (f.from && (m.mine ? "me" : m.from || id) !== f.from && !(m.mine && me && f.from === me.username)) continue;
       if ((f.before && m.ts >= f.before) || (f.after && m.ts < f.after)) continue;
       if (m.file && (m.file.once || m.file.sticker) && !q) continue;
-      const li = chatRow(id, (m.mine ? "You: " : "") + (m.text || fileLabel(m)));
+      const li = chatRow(id, (m.mine ? "You: " : "") + (m.text ? Quality.snippet(m.text, q) : fileLabel(m)));
       li.dataset.id = id;
       li.dataset.mid = m.mid;
+      li.tabIndex = 0;
+      if (q) Quality.markText(li.querySelector("small"), q);
       results.appendChild(li);
       count++;
     }
@@ -2056,7 +2366,7 @@ function runSearch() {
   if (!count) {
     const li = document.createElement("li");
     li.className = "none";
-    li.textContent = "No matches.";
+    li.textContent = f.filtered || !q ? "No matches." : "No matches. Try fewer words, or filters like has:photo, from:me or before:2026-01-31.";
     results.appendChild(li);
   }
 }
@@ -2067,28 +2377,54 @@ function closeSearch() {
   if (document.activeElement !== $("search")) $("search").value = "";
 }
 
-let chatHits = [];
+// Search in this chat looks through the whole saved chat, not just the part
+// that's drawn; matches are marked as they're drawn (renderMessage).
+let chatHits = []; // mids, oldest first
 let chatHit = -1;
+let chatSearchQ = "";
+
+function paintChatHits() {
+  document.querySelectorAll("#messages li.hit").forEach((li) => { li.classList.remove("hit", "hit-current"); Quality.unmark(li); });
+  if (!chatSearchQ) return;
+  const want = new Set(chatHits);
+  document.querySelectorAll("#messages li[data-mid]").forEach((li) => { if (want.has(li.dataset.mid)) markHit(li); });
+}
+function markHit(li) {
+  li.classList.add("hit");
+  li.classList.toggle("hit-current", chatHits[chatHit] === li.dataset.mid);
+  const t = li.querySelector(".text");
+  if (t && !t.querySelector("mark.fm-hl")) Quality.markText(t, chatSearchQ);
+}
 
 function runChatSearch() {
   const q = $("chat-search").value.trim().toLowerCase();
-  document.querySelectorAll("#messages .hit").forEach((el) => el.classList.remove("hit"));
+  chatSearchQ = q;
   chatHits = [];
-  if (q) {
-    document.querySelectorAll("#messages li[data-mid]").forEach((li) => {
-      const t = li.querySelector(".text");
-      if (t && t.textContent.toLowerCase().indexOf(q) !== -1) { li.classList.add("hit"); chatHits.push(li); }
-    });
+  if (q && active) {
+    for (const m of loadChat(active)) if (!m.deleted && !m.system && m.text && m.text.toLowerCase().indexOf(q) !== -1) chatHits.push(m.mid);
   }
   chatHit = chatHits.length - 1;
-  $("chat-search-count").textContent = q ? `${chatHits.length} found` : "";
-  if (chatHits.length) chatHits[chatHit].scrollIntoView({ block: "center" });
+  paintChatHits();
+  showChatHit();
 }
 
-function nextChatHit() {
+function showChatHit() {
+  const count = $("chat-search-count");
+  if (!chatSearchQ) { count.textContent = ""; return; }
+  if (!chatHits.length) { count.textContent = "No matches"; return; }
+  count.textContent = `${chatHit + 1} of ${chatHits.length}`;
+  const mid = chatHits[chatHit];
+  if (!document.querySelector(`#messages [data-mid="${mid}"]`)) jumpTo(mid);
+  document.querySelectorAll("#messages li.hit-current").forEach((li) => li.classList.remove("hit-current"));
+  const el = document.querySelector(`#messages [data-mid="${mid}"]`);
+  if (el) { markHit(el); el.scrollIntoView({ block: "center" }); }
+}
+
+// Enter: the next match up (older); Shift+Enter: back down (newer).
+function nextChatHit(newer) {
   if (!chatHits.length) return;
-  chatHit = (chatHit - 1 + chatHits.length) % chatHits.length;
-  chatHits[chatHit].scrollIntoView({ block: "center" });
+  chatHit = (chatHit + (newer ? 1 : -1) + chatHits.length) % chatHits.length;
+  showChatHit();
 }
 
 // ---------- chat menu ----------
@@ -2126,7 +2462,10 @@ function mainChatMenu() {
   if (isBroadcast(id)) items.push(["Edit recipients", () => openGroupDialog(id, "broadcast")]);
   items.push(["Photos, files and links", () => openMedia(id)]);
   items.push(["📅 Jump to a date", () => jumpToDate(id)]);
-  items.push([`🔔 Notification sound: ${(TONES.find((t) => t[0] === (c.tone || settings.tone || "pop")) || TONES[0])[1]}`, () => TONES.map(([k, label]) => [((c.tone || settings.tone || "pop") === k ? "✓ " : "") + label, () => { c.tone = k; saveChats(); playTone(k); }])]);
+  items.push([`🔔 Notification sound: ${toneLabel(c.tone || settings.tone || "pop")}`, () => {
+    Quality.pickSound({ title: "🔔 Sound for " + chatTitle(id), tones: TONES, current: c.tone || null, allowDefault: true, defaultLabel: toneLabel(settings.tone || "pop"), defaultKey: settings.tone || "pop",
+      play: (k) => playTone(k, true), done: (k) => { if (k) c.tone = k; else delete c.tone; saveChats(); toast("Sound for this chat: " + toneLabel(c.tone || settings.tone || "pop") + "."); } });
+  }]);
   items.push([c.locked ? "🔓 Unlock this chat" : "🔒 Lock this chat", () => {
     if (!c.locked && !store.get("lock", null)) return toast("Set an app lock PIN first (Settings → App lock).");
     c.locked = !c.locked;
@@ -2925,6 +3264,27 @@ $("profile-save").onclick = async () => {
 async function importHistory(all, quiet) {
   let added = 0;
   const touched = new Set();
+  // Each chat is read and parsed once and saved once at the end, instead of
+  // two full reads and a sort + save for every message (minutes for a long
+  // history before).
+  // New messages wait here and are merged into what's saved by then (live
+  // messages can arrive while this runs).
+  const lists = new Map(); // id -> { mids: Set, added: [] }
+  const listFor = (id) => {
+    if (!lists.has(id)) lists.set(id, { mids: new Set(loadChat(id).map((m) => m.mid)), added: [] });
+    return lists.get(id);
+  };
+  const flush = () => {
+    for (const [id, l] of lists) {
+      if (!l.added.length) continue;
+      const list = loadChat(id);
+      const have = new Set(list.map((m) => m.mid));
+      for (const m of l.added) if (!have.has(m.mid)) list.push(m);
+      list.sort((a, b) => a.ts - b.ts);
+      saveChat(id, list);
+    }
+    lists.clear();
+  };
   for (const env of all) {
     const mine = env.from === me.username;
     let p;
@@ -2939,15 +3299,16 @@ async function importHistory(all, quiet) {
     }
     if (mine && (p.kind === "edit" || p.kind === "delete")) {
       const id = p.gid ? "g:" + p.gid : env.to;
+      flush(); // the edit/delete below works on what's saved
       const m = findMessage(id, p.mid);
       if (m && m.mine) p.kind === "edit" ? patchMessage(id, p.mid, Polish.editPatch(m, String(p.text).slice(0, 8000), env.ts)) : deleteMessage(id, p.mid, true);
       continue;
     }
     if (CHAT_KINDS.indexOf(p.kind) === -1) continue;
     const id = p.gid ? "g:" + p.gid : mine ? env.to : env.from;
-    if (findMessage(id, p.mid)) continue;
+    const l = listFor(id);
+    if (l.mids.has(p.mid)) continue;
     ensureChat(id);
-    const list = loadChat(id);
     const m = Object.assign({ mid: p.mid, from: env.from, mine, text: String(p.text || "").slice(0, 8000), ts: env.ts }, cleanExtras(p));
     if (mine) m.status = "sent";
     if (p.kind === "file") {
@@ -2955,15 +3316,15 @@ async function importHistory(all, quiet) {
       m.file = { fid: String(p.fid), name: String(p.name || "file").slice(0, 200), type: String(p.type || ""), size: Number(p.size) || 0, n: Number(p.n) || 1, voice: !!p.voice, missing: !big };
       if (big) m.file.big = big;
     }
-    list.push(m);
-    list.sort((a, b) => a.ts - b.ts);
-    saveChat(id, list);
+    l.added.push(m);
+    l.mids.add(m.mid);
     const c = chats[id];
     if (env.ts >= (c.last || 0)) { c.last = env.ts; c.preview = (mine ? "You: " : "") + previewText(m); }
     if (quiet && !mine && active !== id) c.unread = (c.unread || 0) + 1;
     touched.add(id);
     added++;
   }
+  flush();
   saveChats();
   renderChats();
   updateTitle();
@@ -3159,6 +3520,7 @@ function openSettings() {
   $("set-typing").checked = settings.typing;
   $("set-density").checked = settings.density === "compact";
   $("notify-btn").textContent = Push.status();
+  $("tone-btn").textContent = toneLabel(settings.tone || "pop");
   fillLookControls();
   fillPrivacyControls();
   Polish.fillSettings();
@@ -3283,8 +3645,32 @@ function start() {
   if (action || shared != null) history.replaceState(null, "", location.pathname + location.hash);
   if (action) runAction(action);
   if (shared) whenUnlocked(() => shareToChat(shared));
+  Quality.maybeTour();
+  if (openMessageLink(location.hash)) return;
   if (handleJoinLink(hash)) return;
   if (USERNAME.test(hash) && hash !== me.username) openContact(hash);
+}
+
+// ---------- links to one message (message menu → Copy link) ----------
+//
+// SITE_URL#msg=<chat>/<message id>. Nothing new is sent anywhere: the link
+// only names the chat and message, and opens it on devices that have it.
+const appBase = () => (/^(localhost|127\.0\.0\.1)$/.test(location.hostname) ? location.origin + location.pathname : SITE_URL);
+const messageLink = (id, mid) => Quality.messageLink(appBase(), id, mid);
+function openMessageLink(hash) {
+  const l = Quality.parseMessageLink(hash);
+  if (!l) return false;
+  history.replaceState(null, "", location.pathname + location.search);
+  whenUnlocked(() => {
+    if (!chats[l.chat] || (chats[l.chat].locked && !showLocked)) return toast("That message isn't on this device.");
+    if (!findMessage(l.chat, l.mid)) { openChat(l.chat); return toast("That message isn't saved on this device anymore."); }
+    if (active === l.chat) jumpTo(l.mid); else openChat(l.chat, { highlight: l.mid });
+  });
+  return true;
+}
+// A message link inside a message opens here instead of in a new tab.
+function isOwnMessageLink(url) {
+  return (url.indexOf(SITE_URL) === 0 || url.indexOf(location.origin + location.pathname) === 0) && !!Quality.parseMessageLink(url.slice(url.indexOf("#")));
 }
 
 // ---------- links from other apps and the home screen ----------
@@ -3464,20 +3850,38 @@ $("send-text").onkeydown = (e) => {
       e.preventDefault();
       submitMessage();
     }
-  } else if (e.key === "Escape" && draft.mode) {
+  } else if (e.key === "Escape" && draft.mode && !e.isComposing) {
     clearDraft();
+    saveDraftSoon();
   } else if (e.key === "ArrowUp" && !$("send-text").value && active) {
     const last = loadChat(active).slice().reverse().find((m) => m.mine && !m.file && !m.deleted && !m.system);
     if (last) { e.preventDefault(); startEdit(active, last); }
   }
 };
-$("send-text").oninput = () => {
+$("send-text").oninput = (e) => {
   composerChanged();
-  if ($("send-text").value.trim() && draft.mode !== "edit") sendTyping();
+  saveDraftSoon();
+  // Not while an input method (Chinese, Japanese, Korean…) is still composing a word.
+  if ($("send-text").value.trim() && draft.mode !== "edit" && !(e && e.isComposing)) sendTyping();
 };
+// Closing the tab or switching apps keeps what you were typing.
+window.addEventListener("pagehide", saveComposerDraft);
+document.addEventListener("visibilitychange", () => { if (document.hidden) saveComposerDraft(); });
 $("send-text").addEventListener("paste", (e) => {
-  const list = e.clipboardData && e.clipboardData.files;
-  if (list && list.length) { e.preventDefault(); sendFiles(list); }
+  const cd = e.clipboardData;
+  const list = cd && cd.files;
+  if (!list || !list.length || !active) return;
+  // Word, Excel, LibreOffice and some PDF readers also put a picture of the
+  // copied text on the clipboard: paste the text, not the picture. (A copied
+  // image comes with at most its address as text.)
+  let text = "";
+  try { text = cd.getData("text/plain") || ""; } catch {}
+  const onlyImages = Array.prototype.every.call(list, (f) => /^image\//.test(f.type));
+  if (onlyImages && text.trim() && !/^\s*\S+:\/\/\S+\s*$/.test(text)) return;
+  e.preventDefault();
+  // Show what's about to be sent first: a stray paste shouldn't send a screenshot.
+  const id = active;
+  Quality.confirmFiles(list, chatTitle(id)).then((picked) => { if (picked && active === id) sendFiles(picked); });
 });
 $("chat").addEventListener("dragover", (e) => { if (active) { e.preventDefault(); $("chat").classList.add("dropping"); } });
 $("chat").addEventListener("dragleave", () => $("chat").classList.remove("dropping"));
@@ -3499,7 +3903,7 @@ $("attach-file").onchange = (e) => { sendFiles(e.target.files); e.target.value =
 $("mic-btn").onclick = startVoice;
 $("record-cancel").onclick = () => stopVoice(false);
 $("record-send").onclick = () => stopVoice(true);
-$("draft-cancel").onclick = clearDraft;
+$("draft-cancel").onclick = () => { clearDraft(); saveDraftSoon(); };
 
 $("search").oninput = () => { runSearch(); searchChips(); };
 $("search").onkeydown = (e) => { if (e.key === "Escape") { $("search").value = ""; closeSearch(); searchChips(); } };
@@ -3526,13 +3930,16 @@ $("search-filters").onclick = (e) => {
 };
 $("chat-search").oninput = runChatSearch;
 $("chat-search").onkeydown = (e) => {
-  if (e.key === "Enter") { e.preventDefault(); nextChatHit(); }
+  if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); nextChatHit(e.shiftKey); }
   if (e.key === "Escape") $("chat-search-close").click();
 };
+$("chat-search-prev").onclick = () => nextChatHit(false);
+$("chat-search-next").onclick = () => nextChatHit(true);
 $("chat-search-close").onclick = () => {
   $("chat-search").value = "";
   runChatSearch();
   $("chat-search-bar").hidden = true;
+  if (active && !$("send-text").disabled) $("send-text").focus();
 };
 
 $("back-btn").onclick = closeChat;
@@ -3658,6 +4065,7 @@ Polish.init({
   openSchedule: (text) => { if (text) $("send-text").value = text; openSchedule(); },
   searchChat: (q) => { $("chat-search-bar").hidden = false; $("chat-search").value = q || ""; runChatSearch(); $("chat-search").focus(); },
   jumpToDate: () => active && jumpToDate(active),
+  showLatest: () => showLatest(false),
   globalSearch: () => { if (document.body.classList.contains("in-convo") && window.innerWidth < 760) closeChat(); $("search").focus(); $("search").select(); },
   jumpPinned: () => { const c = active && chats[active]; if (c && c.pinned) jumpTo(c.pinned); else toast("Nothing is pinned in this chat."); },
   replyTo: (mid) => { const m = active && findMessage(active, mid); if (m && !m.deleted && !m.system) startReply(active, m); },
@@ -3756,8 +4164,32 @@ Tools.init({
     Push.showLocal("⏰ Reminder", mode === "none" || locked ? "You asked to be reminded about a message" : mode === "name" ? chatTitle(id) : text.slice(0, 120), id);
   },
 });
+// Offline banner, paste preview, tour, empty states, focus and keyboard help,
+// lazy media (quality.js).
+Quality.init({
+  appVisible: () => appVisible(),
+  waiting: () => waitingCount(),
+  reconnect: () => reconnectNow(),
+  spatial: () => Adapt.spatialActive(),
+  canSend: () => !!active && !$("send-text").disabled,
+  putText: (t) => { const ta = $("send-text"); if (!active || ta.disabled) return; ta.value = t; composerChanged(); saveDraftSoon(); try { ta.focus(); ta.selectionStart = ta.selectionEnd = t.length; } catch {} },
+  hasChats: () => Object.keys(chats).some((id) => chats[id].last && id !== me.username),
+  showAll: () => { showArchived = false; chatFilter = "all"; renderChats(); },
+  newGroup: () => openGroupDialog(null),
+  shareLink: () => $("share-btn").click(),
+  openSaved: () => $("saved-btn").click(),
+  showLatest: () => showLatest(false),
+  loadOlder: () => loadOlder(),
+  loadNewer: () => loadNewer(),
+  enableNotifications: async () => { const said = await Push.enable(conn); toast(said); $("notify-btn").textContent = Push.status(); return Push.status(); },
+  permissionChanged: () => { $("notify-btn").textContent = Push.status(); },
+});
+$("scroll-bottom").onclick = () => showLatest(true);
+$("tour-btn").onclick = () => { closeDialog($("settings-dialog")); setTimeout(() => Quality.tour(true), 50); };
+$("tone-btn").onclick = () => Quality.pickSound({ tones: TONES, current: settings.tone || "pop", play: (k) => playTone(k, true),
+  done: (k) => { settings.tone = k || "pop"; store.set("settings", settings); $("tone-btn").textContent = toneLabel(settings.tone); } });
 // Shortcut help (?) lists the new keys too, before the last few general ones.
-Powerups.SHORTCUTS.splice(Math.max(0, Powerups.SHORTCUTS.length - 3), 0, ...Tools.SHORTCUTS);
+Powerups.SHORTCUTS.splice(Math.max(0, Powerups.SHORTCUTS.length - 3), 0, ...Tools.SHORTCUTS, ...Quality.SHORTCUTS);
 $("backup-btn").onclick = downloadBackup;
 $("banner-backup-btn").onclick = downloadBackup;
 $("export-btn").onclick = exportChats;
@@ -3790,6 +4222,7 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 window.addEventListener("hashchange", () => {
+  if (me && openMessageLink(location.hash)) return;
   const hash = location.hash.slice(1).toLowerCase();
   if (me && handleJoinLink(hash)) return;
   if (me && USERNAME.test(hash) && hash !== me.username) openContact(hash);
@@ -4788,14 +5221,15 @@ function messageInfo(id, m) {
 }
 $("info-close").onclick = () => closeDialog($("info-dialog"));
 
+// A date picker (it was a typed YYYY-MM-DD prompt, hard on phones and TVs).
 function jumpToDate(id) {
-  const raw = prompt("Jump to which date? (YYYY-MM-DD)", new Date().toISOString().slice(0, 10));
-  if (!raw) return;
-  const t = new Date(raw + "T00:00").getTime();
-  if (!t) return toast("That isn't a date.");
-  const m = loadChat(id).find((x) => x.ts >= t);
-  if (!m) return toast("No messages from then or later.");
-  jumpTo(m.mid);
+  const list = loadChat(id);
+  const first = list.find((x) => !x.system);
+  Quality.pickDate(first && first.ts, (t) => {
+    const m = loadChat(id).find((x) => x.ts >= t);
+    if (!m) return toast("No messages from then or later.");
+    if (active !== id) openChat(id, { highlight: m.mid }); else jumpTo(m.mid);
+  });
 }
 
 // ---------- group photo and description ----------

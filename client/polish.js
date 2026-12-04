@@ -216,7 +216,7 @@ function jumpUnreadOrLatest() {
   if (!list) return;
   // First press: the unread line (if any); after that: the latest message.
   if (line && !line.dataset.visited) { line.dataset.visited = "1"; line.scrollIntoView({ block: "start" }); return; }
-  list.scrollTop = list.scrollHeight;
+  if (ctx.showLatest) ctx.showLatest(); else list.scrollTop = list.scrollHeight;
 }
 
 // ---------- formatting toolbar ----------
@@ -703,7 +703,10 @@ function labelIcons(root) {
 
 function initA11y() {
   const list = $("messages");
-  if (list) { list.setAttribute("role", "log"); list.setAttribute("aria-label", "Messages"); list.setAttribute("aria-live", "polite"); list.setAttribute("aria-relevant", "additions"); }
+  // Not a live region: the list is redrawn when a chat opens (and as you
+  // scroll), which would read out dozens of old messages. New messages are
+  // announced on their own (quality.js announce()).
+  if (list) { list.setAttribute("role", "log"); list.setAttribute("aria-label", "Messages"); list.setAttribute("aria-live", "off"); }
   const contacts = $("contacts");
   if (contacts) contacts.setAttribute("aria-label", "Chats");
   labelIcons(document);
