@@ -103,6 +103,10 @@ function rememberProfile(name, p) {
 }
 // Loads saved pictures once at start; moves any old in-localStorage ones over.
 (async () => {
+  // Wait for the rest of this file to run: with nothing to load from
+  // IndexedDB there'd be no await before renderChats(), which needs the
+  // later top-level bindings.
+  await null;
   let shown = 0;
   for (const [name, e] of Object.entries(profiles)) {
     if (!e || !e.p) continue;
@@ -3846,8 +3850,7 @@ function start() {
   if (action || shared != null || to != null) history.replaceState(null, "", location.pathname + location.hash);
   if (action) runAction(action);
   if (shared) whenUnlocked(() => shareToChat(shared.text, shared.card, to));
-  // After this first run finishes (opening a chat needs the whole app set up).
-  else if (to) setTimeout(() => whenUnlocked(() => openChatToken(to)), 0);
+  else if (to) whenUnlocked(() => openChatToken(to));
   publishBridge();
   Quality.maybeTour();
   if (openMessageLink(location.hash)) return;
@@ -4225,16 +4228,29 @@ function shareToChat(text, card, to) {
     cancelLabel: "Not now",
     emptyText: "No chats yet. Type a friend's username above.",
     items: (q) => {
-      const ids = chatChoices().map((c) => c.id).filter((id) => !chats[id].left && !chats[id].blocked);
+      const ids = sendTargets();
       if (ids.indexOf(me.username) === -1) ids.push(me.username);
       if (suggested && !q.trim()) { const i = ids.indexOf(suggested); if (i !== -1) ids.splice(i, 1); ids.unshift(suggested); }
-      const list = ids.map((id) => ({ label: chatTitle(id), hint: id === suggested && !q.trim() ? "Suggested" : chats[id] ? chats[id].preview || "" : "", keywords: [id], avatar: (el) => fillAvatar(el, id), run: () => putInComposer(id, text, card) }));
       const name = q.trim().toLowerCase().replace(/^@/, "");
-      if (USERNAME.test(name) && name !== me.username && !chats[name])
+      // Typing someone's exact username puts them first (and selected).
+      const list = ids.map((id) => ({ label: chatTitle(id), hint: id === suggested && !q.trim() ? "Suggested" : chats[id] ? chats[id].preview || "" : "", keywords: [id, "@" + id], first: id === name, avatar: (el) => fillAvatar(el, id), run: () => putInComposer(id, text, card) }));
+      if (USERNAME.test(name) && name !== me.username && !chats[name] && ids.indexOf(name) === -1)
         list.push({ label: "New chat with @" + name, icon: "＋", always: true, run: () => openContact(name).then(() => { if (active === name) putInComposer(name, text, card); }) });
       return list;
     },
   });
+}
+
+// Who "Send to…" offers: chats with messages (newest first), then chats
+// with none yet, then contacts (people whose key this browser already has)
+// without a chat. Never left, blocked or locked chats.
+function sendTargets() {
+  const ok = (id) => !chats[id].left && !chats[id].blocked && !chats[id].locked;
+  const recent = chatChoices().map((c) => c.id).filter(ok);
+  const byTitle = (a, b) => chatTitle(a).localeCompare(chatTitle(b));
+  const quiet = Object.keys(chats).filter((id) => ok(id) && recent.indexOf(id) === -1).sort(byTitle);
+  const contacts = Object.keys(peers).filter((n) => USERNAME.test(n) && n !== me.username && !chats[n]).sort(byTitle);
+  return recent.concat(quiet, contacts);
 }
 
 function putInComposer(id, text, card) {
@@ -4793,30 +4809,6 @@ if (me && Vault.hasRawKeys(me)) {
   Vault.migrate(store).then((pub) => {
     if (pub && me && Vault.hasRawKeys(me) && me.sigPub.x === pub.sigPub.x && me.ecdhPub.x === pub.ecdhPub.x) me = Object.assign(pub, { username: me.username });
   });
-}
-
-if (me) {
-  start();
-} else {
-  $("welcome").hidden = false;
-  const hash = location.hash.slice(1).toLowerCase();
-  if (USERNAME.test(hash)) $("invite-note").textContent = `@${hash} invited you. Pick a username to message them.`;
-  // Nobody is signed in here: the Free apps shouldn't show an old unread count.
-  try { if (localStorage.getItem(Fc.BRIDGE_KEY) != null) fcBridge.clear(); } catch {}
-  // Shared from another app before signing in: keep it for after.
-  if (rememberShare(new URLSearchParams(location.search))) {
-    $("invite-note").textContent = "Sign in or create an account, then pick who to send your shared text to.";
-    const keep = location.search.slice(1).split("&").filter((kv) => kv && !/^(share|card|to|title|text|url)=/.test(kv)).join("&");
-    history.replaceState(null, "", location.pathname + (keep ? "?" + keep : "") + location.hash);
-  }
-  // Sign-ups may need an invite code or the admin's approval.
-  Relays.pick().then(() => api("/api/signup")).then((r) => {
-    const code = new URLSearchParams(location.search).get("invite");
-    $("signup-invite-row").hidden = r.mode !== "invite";
-    if (code) $("signup-invite").value = code;
-    $("signup-mode-note").textContent = r.mode === "approval" ? "New accounts are checked by the admin before they can send messages."
-      : r.mode === "closed" ? "Sign-ups are closed right now." : r.mode === "invite" ? "You need an invite code to sign up." : "";
-  }).catch(() => {});
 }
 
 // ---------- emoji picker and stickers ----------
@@ -5978,4 +5970,33 @@ function showAdminRequest(ev) {
   box.hidden = false;
   playTone("bell");
   if (document.hidden) Push.showLocal("Admin access request", `@${ev.user} · ${ev.device}`, null, true);
+}
+
+// ---------- start ----------
+//
+// Last in the file on purpose: start() and everything it calls may use any
+// top-level let/const above, which only exist once their line has run
+// (tests/startup-order.test.mjs checks this).
+if (me) {
+  start();
+} else {
+  $("welcome").hidden = false;
+  const hash = location.hash.slice(1).toLowerCase();
+  if (USERNAME.test(hash)) $("invite-note").textContent = `@${hash} invited you. Pick a username to message them.`;
+  // Nobody is signed in here: the Free apps shouldn't show an old unread count.
+  try { if (localStorage.getItem(Fc.BRIDGE_KEY) != null) fcBridge.clear(); } catch {}
+  // Shared from another app before signing in: keep it for after.
+  if (rememberShare(new URLSearchParams(location.search))) {
+    $("invite-note").textContent = "Sign in or create an account, then pick who to send your shared text to.";
+    const keep = location.search.slice(1).split("&").filter((kv) => kv && !/^(share|card|to|title|text|url)=/.test(kv)).join("&");
+    history.replaceState(null, "", location.pathname + (keep ? "?" + keep : "") + location.hash);
+  }
+  // Sign-ups may need an invite code or the admin's approval.
+  Relays.pick().then(() => api("/api/signup")).then((r) => {
+    const code = new URLSearchParams(location.search).get("invite");
+    $("signup-invite-row").hidden = r.mode !== "invite";
+    if (code) $("signup-invite").value = code;
+    $("signup-mode-note").textContent = r.mode === "approval" ? "New accounts are checked by the admin before they can send messages."
+      : r.mode === "closed" ? "Sign-ups are closed right now." : r.mode === "invite" ? "You need an invite code to sign up." : "";
+  }).catch(() => {});
 }

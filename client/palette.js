@@ -3,6 +3,8 @@
 //
 //   openPicker({ title, placeholder, intro, items: (query) => [item], onClose })
 //   item = { label, hint?, icon?, keywords?, key?, avatar?(el), run(query) }
+//   (always: kept while searching, listed last; first: listed first while
+//   searching, e.g. the exact name typed)
 //
 // Up/Down pick, Enter runs, Esc closes. Matches every word of the query
 // (accents ignored), earlier and whole-word matches first. Plain DOM, works
@@ -95,7 +97,7 @@ export function openPicker(opts) {
     const q = input.value.trim();
     const all = opts.items(q) || [];
     items = q ? all.map((it, i) => [it, score(it, q), i]).filter((x) => x[1] > 0 || x[0].always)
-      .sort((a, b) => (a[0].always ? 1 : 0) - (b[0].always ? 1 : 0) || b[1] - a[1] || a[2] - b[2]).map((x) => x[0]) : all;
+      .sort((a, b) => (b[0].first ? 1 : 0) - (a[0].first ? 1 : 0) || (a[0].always ? 1 : 0) - (b[0].always ? 1 : 0) || b[1] - a[1] || a[2] - b[2]).map((x) => x[0]) : all;
     items = items.slice(0, 60);
     sel = Math.min(sel, Math.max(0, items.length - 1));
     clear(list);
