@@ -21,6 +21,7 @@ import * as Services from "./services.js";
 import * as Powerups from "./powerups.js";
 import * as Folders from "./folders.js";
 import { openPicker, pickerOpen } from "./palette.js";
+import * as Polish from "./polish.js";
 
 window.FM_LOADED = true;
 
@@ -416,7 +417,7 @@ async function handleIncoming(env) {
     }
     case "edit": {
       const m = findMessage(id, p.mid);
-      if (m && m.from === env.from && !m.deleted) patchMessage(id, p.mid, { text: String(p.text).slice(0, 8000), edited: env.ts });
+      if (m && m.from === env.from && !m.deleted) patchMessage(id, p.mid, Polish.editPatch(m, String(p.text).slice(0, 8000), env.ts));
       return;
     }
     case "delete": {
@@ -693,7 +694,12 @@ function addMessage(id, m) {
   if (!m.mine && !m.system && !(active === id && !document.hidden)) c.unread = (c.unread || 0) + 1;
   saveChats();
   renderChats();
-  if (active === id) appendMessage(id, m, true);
+  if (active === id) {
+    // Reading further up: stay there and count it on the jump-to-latest button.
+    const stay = !m.mine && !m.system && !Polish.nearBottom();
+    appendMessage(id, m, !stay);
+    if (stay) Polish.noteIncoming();
+  }
   updateTitle();
 }
 
@@ -1131,7 +1137,10 @@ function chatRow(id, snippet) {
     small.textContent = snippet || c.preview || "";
   }
   const badge = li.querySelector(".badge");
-  if ((c.unread || c.markedUnread) && !snippet) badge.textContent = (c.mentioned ? "@ " : "") + (c.unread || ""); else badge.remove();
+  if ((c.unread || c.markedUnread) && !snippet) {
+    badge.textContent = (c.mentioned ? "@ " : "") + (c.unread || "");
+    badge.setAttribute("aria-label", c.unread ? `${c.unread} unread${c.mentioned ? ", you were mentioned" : ""}` : "Marked unread");
+  } else badge.remove();
   return li;
 }
 
@@ -1320,6 +1329,7 @@ function renderFile(id, m, bubble) {
       box.appendChild(a);
       if (f.voice) {
         box.classList.add("voice");
+        Polish.waveform(box, url, a, f.fid);
         const speed = document.createElement("button");
         speed.className = "speed";
         speed.textContent = "1×";
@@ -1364,6 +1374,12 @@ function renderMessage(id, m) {
   }
   const bubble = document.createElement("div");
   bubble.className = "bubble";
+  // Screen readers hear who said it, even in direct chats where no name shows.
+  const who = document.createElement("span");
+  who.className = "sr-only";
+  who.textContent = (m.mine ? "You" : shortName(m.from || id)) + ", " + time(m.ts) + ": ";
+  bubble.appendChild(who);
+  if (!m.mine && m.text && !m.deleted && new RegExp("@" + me.username + "\\b", "i").test(m.text)) li.classList.add("mentions-me");
   if (m.fwd && !m.deleted) {
     const f = document.createElement("div");
     f.className = "fwd";
@@ -1372,7 +1388,7 @@ function renderMessage(id, m) {
   }
   if (m.deleted) {
     bubble.classList.add("deleted");
-    bubble.textContent = m.mine ? "You deleted this message" : "This message was deleted";
+    bubble.appendChild(document.createTextNode(m.mine ? "You deleted this message" : "This message was deleted"));
   } else {
     if (m.reply) {
       const q = document.createElement("div");
@@ -1430,11 +1446,25 @@ function renderMessage(id, m) {
   status.className = "status";
   status.textContent = statusLabel(m) ? " · " + statusLabel(m) : "";
   meta.appendChild(status);
+  if (m.edited && !m.deleted && m.history && m.history.length) {
+    const h = document.createElement("button");
+    h.type = "button";
+    h.className = "link edit-history";
+    h.textContent = "history";
+    h.title = "See earlier versions";
+    h.setAttribute("aria-label", "Edit history");
+    h.onclick = (e) => { e.stopPropagation(); Polish.showHistory(m); };
+    meta.appendChild(document.createTextNode(" · "));
+    meta.appendChild(h);
+  }
   li.appendChild(meta);
-  if (!m.deleted) bubble.onclick = (e) => {
-    if (e.target.closest("a, audio, video")) return;
-    openMessageMenu(id, m.mid, e);
-  };
+  if (!m.deleted) {
+    bubble.tabIndex = 0; // keyboard and TV remotes reach messages; Enter opens the menu (adapt.js)
+    bubble.onclick = (e) => {
+      if (e.target.closest("a, audio, video, canvas, button")) return;
+      openMessageMenu(id, m.mid, e);
+    };
+  }
   return li;
 }
 
@@ -1590,6 +1620,7 @@ function saveComposerDraft() {
 
 function openChat(id, opts = {}) {
   const scrollTop = $("messages").scrollTop;
+  const unreadBefore = active === id ? 0 : (chats[id] && chats[id].unread) || 0;
   if (active !== id) {
     saveComposerDraft();
     clearDraft();
@@ -1610,9 +1641,17 @@ function openChat(id, opts = {}) {
   const list = $("messages");
   clear(list);
   delete list.dataset.day;
-  for (const m of loadChat(id)) appendMessage(id, m, false);
+  const history = loadChat(id);
+  for (const m of history) appendMessage(id, m, false);
+  Polish.resetUnseen();
+  // The first unread message from someone else gets an "N unread" line above it.
+  let firstUnread = null;
+  for (let i = history.length - 1, n = 0; i >= 0 && n < unreadBefore; i--) {
+    if (!history[i].mine && !history[i].system) { n++; firstUnread = history[i].mid; }
+  }
   if (opts.keepScroll) list.scrollTop = scrollTop;
   else if (opts.highlight) jumpTo(opts.highlight);
+  else if (firstUnread && unreadBefore > 2 && Polish.markUnread(list, firstUnread, unreadBefore)) {}
   else if (list.lastElementChild) list.lastElementChild.scrollIntoView(false);
   document.body.classList.add("in-convo");
   closeSearch();
@@ -1666,8 +1705,9 @@ function notify(id, title, body, mentioned) {
   if (inDnd()) return;
   if (document.hidden || active !== id) playTone((chats[id] && chats[id].tone) || settings.tone || "pop");
   if (!document.hidden) return;
-  if (chats[id] && chats[id].locked) return Push.showLocal("FreeMessenger", "New message", id);
-  Push.showLocal((mentioned ? "@ " : "") + title, String(body).slice(0, 120), id);
+  const mode = Polish.notifyMode();
+  if ((chats[id] && chats[id].locked) || mode === "none") return Push.showLocal("FreeMessenger", "New message", id);
+  Push.showLocal((mentioned ? "@ " : "") + title, mode === "name" ? "New message" : String(body).slice(0, 120), id);
 }
 
 // ---------- notification sounds (made with WebAudio, no sound files) ----------
@@ -1710,9 +1750,10 @@ function openMessageMenu(id, mid, e) {
   const reacts = $("msg-reactions");
   clear(reacts);
   const mine = m.reactions && m.reactions[me.username];
-  for (const emoji of QUICK_REACTIONS) {
+  for (const emoji of Polish.quickReactions(QUICK_REACTIONS)) {
     const b = document.createElement("button");
     b.textContent = emoji;
+    b.setAttribute("aria-label", "React " + (Polish.emojiName(emoji) || emoji));
     b.className = emoji === mine ? "picked" : "";
     b.onclick = () => { react(id, mid, emoji); hideMessageMenu(); };
     reacts.appendChild(b);
@@ -1765,6 +1806,7 @@ function openMessageMenu(id, mid, e) {
   }, "danger-text");
   if (m.file && m.file.ready) add("Save file", () => saveFile(m.file));
   if (m.mine && !m.file && canSend) add("Edit", () => startEdit(id, m));
+  if (m.history && m.history.length && !m.deleted) add("🕓 Edit history", () => Polish.showHistory(m));
   if (m.mine && canSend) add("Delete for everyone", () => {
     if (!confirm("Delete this message for everyone in the chat?")) return;
     deleteMessage(id, mid, true);
@@ -1774,10 +1816,14 @@ function openMessageMenu(id, mid, e) {
   add("Delete for me", () => deleteMessage(id, mid, false), "danger-text");
   menu.hidden = false;
   const r = menu.getBoundingClientRect();
-  const x = Math.min(Math.max(8, e.clientX - r.width / 2), window.innerWidth - r.width - 8);
-  const y = e.clientY + r.height + 12 > window.innerHeight ? Math.max(8, e.clientY - r.height - 8) : e.clientY + 8;
+  // Opened from the keyboard (no pointer position): under the message instead.
+  let cx = e.clientX, cy = e.clientY;
+  if (!cx && !cy && e.target && e.target.getBoundingClientRect) { const b = e.target.getBoundingClientRect(); cx = b.left + b.width / 2; cy = b.bottom; }
+  const x = Math.min(Math.max(8, cx - r.width / 2), window.innerWidth - r.width - 8);
+  const y = cy + r.height + 12 > window.innerHeight ? Math.max(8, cy - r.height - 8) : cy + 8;
   menu.style.left = x + "px";
   menu.style.top = y + "px";
+  if (!e.clientX && !e.clientY) { const first = reacts.querySelector("button"); if (first) try { first.focus(); } catch {} }
 }
 
 function hideMessageMenu() {
@@ -1790,7 +1836,7 @@ function react(id, mid, emoji) {
   if (!m) return;
   const reactions = Object.assign({}, m.reactions);
   const next = reactions[me.username] === emoji ? "" : emoji;
-  if (next) reactions[me.username] = next; else delete reactions[me.username];
+  if (next) { reactions[me.username] = next; Polish.noteEmoji(next); } else delete reactions[me.username];
   patchMessage(id, mid, { reactions });
   sendControlToChat(id, { kind: "react", mid, emoji: next });
 }
@@ -1841,7 +1887,7 @@ function submitMessage() {
   if (draft.mode === "edit") {
     const m = findMessage(active, draft.mid);
     if (m && text && text !== m.text) {
-      patchMessage(active, draft.mid, { text: text.slice(0, 8000), edited: Date.now() });
+      patchMessage(active, draft.mid, Polish.editPatch(m, text.slice(0, 8000), Date.now()));
       sendControlToChat(active, { kind: "edit", mid: draft.mid, text: text.slice(0, 8000) });
     }
     $("send-text").value = "";
@@ -1849,9 +1895,17 @@ function submitMessage() {
     return;
   }
   if (!text) return;
+  const cmd = text[0] === "/" ? Polish.runSlash(text) : null;
+  if (cmd && cmd.handled) {
+    if (!cmd.keep) { $("send-text").value = ""; if (chats[active]) chats[active].draft = undefined; }
+    $("mention-list").hidden = true;
+    composerChanged();
+    return;
+  }
+  const out = cmd && cmd.text ? cmd.text : text;
   $("send-text").value = "";
   if (chats[active]) chats[active].draft = undefined;
-  sendText(active, text.slice(0, 8000), pendingSend);
+  sendText(active, out.slice(0, 8000), pendingSend);
   pendingSend = null;
   composerChanged();
 }
@@ -1930,8 +1984,11 @@ const SEARCH_KINDS = {
 function parseSearch(raw) {
   const f = { text: "", has: null, from: null, before: 0, after: 0, filtered: false };
   const day = (s, end) => { const p = s.split("-").map(Number); if (p.length !== 3 || !p[0]) return 0; return new Date(p[0], p[1] - 1, p[2] + (end ? 1 : 0)).getTime(); };
-  f.text = raw.replace(/(^|\s)(has|from|before|after):(\S+)/g, (all, sp, key, val) => {
-    if (key === "has" && SEARCH_KINDS[val.replace(/s$/, "")]) f.has = val.replace(/s$/, "");
+  const ALIAS = { image: "photo", img: "photo", picture: "photo", pic: "photo", pics: "photo", audio: "voice", doc: "file", document: "file", url: "link" };
+  f.text = raw.replace(/(^|\s)(has|from|before|after|on):(\S+)/g, (all, sp, key, val) => {
+    const kind = ALIAS[val] || ALIAS[val.replace(/s$/, "")] || val.replace(/s$/, "");
+    if (key === "has" && SEARCH_KINDS[kind]) f.has = kind;
+    else if (key === "on" && day(val, false)) { f.after = day(val, false); f.before = day(val, true); }
     else if (key === "from") f.from = val.replace(/^@/, "");
     else if (key === "before") f.before = day(val, false);
     else if (key === "after") f.after = day(val, true);
@@ -2072,6 +2129,7 @@ function mainChatMenu() {
     renderChats();
   }]).concat([["＋ New folder…", () => editFolder({ id: "", name: "", chats: [id] })]])]);
   items.push(["Background and animation", () => editChatLook(id)]);
+  items.push(["🎨 Chat colour and pattern", () => Polish.editChatStyle(id, c.style, (style) => { c.style = style || undefined; saveChats(); applyChatLook(id); })]);
   items.push(["Search in this chat", () => {
     $("chat-search-bar").hidden = false;
     $("chat-search").focus();
@@ -2090,7 +2148,7 @@ function mainChatMenu() {
     toast(!on ? "Notifications on for this chat." : ms ? `Muted until ${new Date(c.muteUntil).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" })}.` : "Muted.");
   };
   if (c.muted) items.push([c.muteUntil ? `Unmute (muted until ${new Date(c.muteUntil).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" })})` : "Unmute notifications", () => setMute(false)]);
-  else items.push(["Mute notifications", () => [["For 1 hour", () => setMute(true, 3600e3)], ["For 8 hours", () => setMute(true, 8 * 3600e3)], ["For 1 week", () => setMute(true, 7 * 86400e3)], ["Always", () => setMute(true, 0)]]]);
+  else items.push(["Mute notifications", () => [["For 1 hour", () => setMute(true, 3600e3)], ["For 8 hours", () => setMute(true, 8 * 3600e3)], ["For 1 week", () => setMute(true, 7 * 86400e3)], ["Until a time I pick…", () => Polish.pickTime("🔕 Mute until…", Date.now() + 86400e3, (at) => setMute(true, at - Date.now()))], ["Always", () => setMute(true, 0)]]]);
   if (group) {
     if (!c.left) items.push([`Members (${c.members.length})`, () => memberMenu(id)]);
     if (!c.left && isGroupAdmin(c, me.username)) {
@@ -2632,6 +2690,7 @@ applySettings();
 function applyChatLook(id) {
   const c = chats[id] || {};
   Look.applyChat(c.look ? Object.assign({ key: id }, c.look) : null, settings.look || {});
+  Polish.applyChatStyle(c.style);
 }
 
 function editChatLook(id) {
@@ -2863,7 +2922,7 @@ async function importHistory(all, quiet) {
     if (mine && (p.kind === "edit" || p.kind === "delete")) {
       const id = p.gid ? "g:" + p.gid : env.to;
       const m = findMessage(id, p.mid);
-      if (m && m.mine) p.kind === "edit" ? patchMessage(id, p.mid, { text: String(p.text).slice(0, 8000), edited: env.ts }) : deleteMessage(id, p.mid, true);
+      if (m && m.mine) p.kind === "edit" ? patchMessage(id, p.mid, Polish.editPatch(m, String(p.text).slice(0, 8000), env.ts)) : deleteMessage(id, p.mid, true);
       continue;
     }
     if (CHAT_KINDS.indexOf(p.kind) === -1) continue;
@@ -3084,6 +3143,7 @@ function openSettings() {
   $("notify-btn").textContent = Push.status();
   fillLookControls();
   fillPrivacyControls();
+  Polish.fillSettings();
   openDialog($("settings-dialog"));
   updateLookPreview();
 }
@@ -3558,6 +3618,54 @@ Adapt.gamepadMap[2] = () => { if (active && !$("send-text").disabled) $("send-te
 Adapt.gamepadMap[3] = () => openPalette();                                                         // Y: go to…
 Adapt.gamepadMap[9] = () => { if (me && $("menu").hidden) { $("menu").hidden = false; const b = $("menu").querySelector("button:not([hidden])"); if (b) b.focus(); } }; // Menu
 Powerups.initScrollButton();
+// Edit history, recent emoji, unread line, formatting bar, slash commands,
+// chat colours, swipes, more shortcuts and privacy options (polish.js).
+Polish.init({
+  settings,
+  files,
+  me: () => me,
+  myName: () => (me ? (Object.assign({}, store.get("myProfile", {}), profileOf(me.username)).display || "@" + me.username) : ""),
+  active: () => active,
+  chat: (id) => chats[id],
+  appVisible: () => appVisible(),
+  isUnread: (id) => !!(chats[id] && (chats[id].unread || chats[id].markedUnread)),
+  openChat: (id) => openChat(id),
+  chatTitle: (id) => chatTitle(id),
+  toast: (t) => toast(t),
+  composerChanged: () => composerChanged(),
+  wrapSelection: (mark) => wrapSelection(mark),
+  unlock: () => unlockApp(),
+  openPoll: (q) => { openPollDialog(); if (q) $("poll-q").value = q.slice(0, 300); },
+  openSchedule: (text) => { if (text) $("send-text").value = text; openSchedule(); },
+  searchChat: (q) => { $("chat-search-bar").hidden = false; $("chat-search").value = q || ""; runChatSearch(); $("chat-search").focus(); },
+  jumpToDate: () => active && jumpToDate(active),
+  globalSearch: () => { if (document.body.classList.contains("in-convo") && window.innerWidth < 760) closeChat(); $("search").focus(); $("search").select(); },
+  jumpPinned: () => { const c = active && chats[active]; if (c && c.pinned) jumpTo(c.pinned); else toast("Nothing is pinned in this chat."); },
+  replyTo: (mid) => { const m = active && findMessage(active, mid); if (m && !m.deleted && !m.system) startReply(active, m); },
+  replyLast: () => {
+    const c = active && chats[active];
+    if (!c || c.left || c.blocked) return;
+    const m = loadChat(active).filter((x) => !x.mine && !x.system && !x.deleted).pop();
+    if (m) startReply(active, m); else toast("Nothing to reply to yet.");
+  },
+  toggleArchive: (id) => {
+    const c = chats[id];
+    if (!c) return;
+    c.archived = !c.archived;
+    saveChats();
+    if (c.archived && active === id) closeChat(); else renderChats();
+    toast(c.archived ? "Archived." : "Moved back to your chats.");
+  },
+  toggleUnread: (id) => {
+    const c = chats[id];
+    if (!c) return;
+    if (c.unread || c.markedUnread) { c.unread = 0; c.markedUnread = false; c.mentioned = false; if (active === id) sendReadReceipts(id); }
+    else { c.markedUnread = true; if (active === id) { saveChats(); closeChat(); updateTitle(); return toast("Marked as unread."); } }
+    saveChats();
+    renderChats();
+    updateTitle();
+  },
+});
 $("backup-btn").onclick = downloadBackup;
 $("banner-backup-btn").onclick = downloadBackup;
 $("export-btn").onclick = exportChats;
@@ -3639,7 +3747,7 @@ if (me) {
 
 // ---------- emoji picker and stickers ----------
 
-let emojiTab = 0;
+let emojiTab = null; // -1 = recently used, EMOJI.length = stickers
 let emojiMode = "insert"; // or "react"
 let emojiReact = null;
 
@@ -3648,38 +3756,67 @@ function toggleEmoji(mode, reactTo) {
   emojiMode = mode || "insert";
   emojiReact = reactTo || null;
   if (!panel.hidden && !mode) { panel.hidden = true; return; }
+  if (emojiTab === null) emojiTab = Polish.recentEmoji(1).length ? -1 : 0;
+  const search = $("emoji-search");
+  if (search) search.value = "";
   drawEmoji();
   panel.hidden = false;
+}
+
+function emojiButton(grid, e) {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.textContent = e;
+  const name = Polish.emojiName(e);
+  if (name) { b.title = name; b.setAttribute("aria-label", name); }
+  b.onclick = (ev) => { ev.stopPropagation(); pickEmoji(e); };
+  grid.appendChild(b);
 }
 
 function drawEmoji() {
   const tabs = $("emoji-tabs");
   const grid = $("emoji-grid");
   clear(tabs);
-  const all = EMOJI.map((c) => [c[0], c[1]]).concat(emojiMode === "insert" ? [["🎟️", "Stickers"]] : []);
-  all.forEach(([icon, name], i) => {
+  const all = [["🕘", "Recently used", -1]].concat(EMOJI.map((c, i) => [c[0], c[1], i]), emojiMode === "insert" ? [["🎟️", "Stickers", EMOJI.length]] : []);
+  if (emojiTab === null || emojiTab > (emojiMode === "insert" ? EMOJI.length : EMOJI.length - 1)) emojiTab = 0;
+  all.forEach(([icon, name, i]) => {
     const b = document.createElement("button");
     b.type = "button";
     b.textContent = icon;
     b.title = name;
+    b.setAttribute("aria-label", name);
     b.className = i === emojiTab ? "on" : "";
-    b.onclick = (e) => { e.stopPropagation(); emojiTab = i; drawEmoji(); };
+    b.onclick = (e) => { e.stopPropagation(); emojiTab = i; if ($("emoji-search")) $("emoji-search").value = ""; drawEmoji(); };
     tabs.appendChild(b);
   });
-  if (emojiTab >= all.length) emojiTab = 0;
   clear(grid);
-  grid.className = emojiTab === EMOJI.length ? "sticker-grid" : "";
-  if (emojiTab === EMOJI.length) return drawStickers(grid);
-  for (const e of EMOJI[emojiTab][2]) {
-    const b = document.createElement("button");
-    b.type = "button";
-    b.textContent = e;
-    b.onclick = (ev) => { ev.stopPropagation(); pickEmoji(e); };
-    grid.appendChild(b);
+  const q = $("emoji-search") ? $("emoji-search").value.trim() : "";
+  grid.className = !q && emojiTab === EMOJI.length ? "sticker-grid" : "";
+  if (q) {
+    const found = Polish.searchEmoji(q, EMOJI);
+    found.forEach((e) => emojiButton(grid, e));
+    if (!found.length) { const p = document.createElement("p"); p.className = "hint emoji-none"; p.textContent = "No emoji found."; grid.appendChild(p); }
+    return;
   }
+  if (emojiTab === EMOJI.length) return drawStickers(grid);
+  if (emojiTab === -1) {
+    const recent = Polish.recentEmoji(40);
+    recent.forEach((e) => emojiButton(grid, e));
+    if (!recent.length) { const p = document.createElement("p"); p.className = "hint emoji-none"; p.textContent = "Emoji you use show up here."; grid.appendChild(p); }
+    return;
+  }
+  for (const e of EMOJI[emojiTab][2]) emojiButton(grid, e);
+}
+if ($("emoji-search")) {
+  $("emoji-search").addEventListener("input", drawEmoji);
+  $("emoji-search").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); const first = $("emoji-grid").querySelector("button"); if (first) first.click(); }
+    if (e.key === "Escape") { e.preventDefault(); $("emoji-panel").hidden = true; $("send-text").focus(); }
+  });
 }
 
 function pickEmoji(e) {
+  if (emojiMode !== "react") Polish.noteEmoji(e);
   if (emojiMode === "react" && emojiReact) {
     react(emojiReact.id, emojiReact.mid, e);
     $("emoji-panel").hidden = true;
@@ -3898,7 +4035,27 @@ function showStarred() {
 // ---------- text formatting: **bold** _italic_ ~strike~ `code` ```block``` ||spoiler|| @mention ----------
 
 let fmtRe = null;
+// Lines starting with "> " become a quote block; the rest is formatted inline.
 function formatText(el, text) {
+  if (!/(^|\n)> \S/.test(text)) return formatInline(el, text);
+  const lines = text.split("\n");
+  for (let i = 0; i < lines.length;) {
+    const quote = /^> /.test(lines[i]);
+    let j = i;
+    while (j < lines.length && /^> /.test(lines[j]) === quote) j++;
+    const chunk = lines.slice(i, j);
+    if (quote) {
+      const q = document.createElement("blockquote");
+      formatInline(q, chunk.map((l) => l.slice(2)).join("\n"));
+      el.appendChild(q);
+    } else {
+      formatInline(el, chunk.join("\n"));
+    }
+    i = j;
+  }
+}
+
+function formatInline(el, text) {
   // Links first, so formatting marks inside addresses are left alone.
   const linkRe = /\bhttps?:\/\/[^\s<>"']+[^\s<>"'.,;:!?)\]]/gi;
   let last = 0;
@@ -4103,8 +4260,16 @@ async function pinHash(pin, salt) {
 
 let lockedOut = 0;
 let hiddenAt = 0;
+// After the right PIN, or a fingerprint / face (polish.js).
+function unlockApp() {
+  const lock = store.get("lock", null);
+  $("lock").hidden = true;
+  if (afterUnlock) { const f = afterUnlock; afterUnlock = null; f(); }
+  if (lock) { lock.fails = 0; store.set("lock", lock); }
+}
 function lockNow() {
   if (!store.get("lock", null)) return;
+  Polish.lockShown();
   $("lock").hidden = false;
   $("lock-pin").value = "";
   $("lock-error").textContent = "";
@@ -4120,10 +4285,7 @@ $("lock-form").onsubmit = async (e) => {
   if (!lock) return ($("lock").hidden = true);
   if (Date.now() < lockedOut) return ($("lock-error").textContent = "Too many tries. Wait a moment.");
   if ((await pinHash($("lock-pin").value, lock.salt)) === lock.hash) {
-    $("lock").hidden = true;
-    if (afterUnlock) { const f = afterUnlock; afterUnlock = null; f(); }
-    lock.fails = 0;
-    store.set("lock", lock);
+    unlockApp();
     return;
   }
   lock.fails = (lock.fails || 0) + 1;
@@ -4136,6 +4298,7 @@ $("lock-btn").onclick = async () => {
   if (store.get("lock", null)) {
     if (!confirm("Turn off the app lock?")) return;
     store.remove("lock");
+    Polish.lockChanged();
     $("lock-btn").textContent = "Set a PIN";
     return toast("App lock is off.");
   }
@@ -4146,6 +4309,7 @@ $("lock-btn").onclick = async () => {
   const salt = uuid();
   store.set("lock", { salt, hash: await pinHash(pin, salt) });
   $("lock-btn").textContent = "Turn off";
+  Polish.lockChanged();
   toast("App lock is on.");
 };
 $("set-lock-after").onchange = () => { settings.lockAfter = Number($("set-lock-after").value); store.set("settings", settings); };
@@ -4265,17 +4429,30 @@ function useQuick(text) {
   composerChanged();
 }
 
-function quickSuggest() {
+// Slash commands (/shrug, /me…, polish.js) first, then your quick replies.
+function quickItems() {
   const list = quickMatches();
-  if (!list) return;
+  if (!list) return null;
+  const ta = $("send-text");
+  const cmds = Polish.commandMatches(ta.value.slice(0, ta.selectionStart || 0));
+  return cmds.map((c) => ({ label: c.label, hint: c.hint, run: () => {
+    if (c.instant) { ta.value = c.insert; submitMessage(); return; }
+    useQuick(c.insert);
+  } })).concat(list.map((r) => ({ label: "⚡ " + r, run: () => useQuick(r) })));
+}
+function quickSuggest() {
+  const items = quickItems();
+  if (!items) return;
   const box = $("mention-list");
   clear(box);
-  if (!list.length) { box.hidden = true; return; }
-  for (const r of list) {
+  if (!items.length) { box.hidden = true; return; }
+  for (const it of items) {
     const b = document.createElement("button");
     b.type = "button";
-    b.textContent = "⚡ " + r;
-    b.onmousedown = (e) => { e.preventDefault(); useQuick(r); };
+    b.textContent = it.label;
+    if (it.hint) { const h = document.createElement("small"); h.textContent = " " + it.hint; b.appendChild(h); }
+    b.onmousedown = (e) => { e.preventDefault(); it.run(); };
+    b.onclick = (e) => { if (e.detail === 0) it.run(); }; // Enter / remote OK
     box.appendChild(b);
   }
   box.hidden = false;
@@ -4283,10 +4460,10 @@ function quickSuggest() {
 $("send-text").addEventListener("input", quickSuggest);
 $("send-text").addEventListener("keydown", (e) => {
   if (e.key !== "Tab" || $("mention-list").hidden) return;
-  const list = quickMatches();
-  if (!list || !list.length) return;
+  const items = quickItems();
+  if (!items || !items.length) return;
   e.preventDefault();
-  useQuick(list[0]);
+  items[0].run();
 });
 $("quick-btn").onclick = () => {
   $("quick-text").value = quickReplies().join("\n");

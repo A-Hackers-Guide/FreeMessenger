@@ -27,6 +27,23 @@ function dndNow() {
     } catch { resolve(false); }
   });
 }
+// Settings → Notifications show: "full", "name" or "none" (saved by the app
+// in IndexedDB like the Do Not Disturb hours).
+function notifyPrivacy() {
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open("freemessenger", 1);
+      req.onsuccess = () => {
+        try {
+          const g = req.result.transaction("files").objectStore("files").get("notifyPrivacy");
+          g.onsuccess = () => resolve(g.result || "full");
+          g.onerror = () => resolve("full");
+        } catch { resolve("full"); }
+      };
+      req.onerror = () => resolve("full");
+    } catch { resolve("full"); }
+  });
+}
 const SHELL = ["./", "index.html", "style.css", "app.min.js", "crypto-fallback.min.js", "manifest.webmanifest", "icon-192.png", "icon-512.png", "icon-maskable-192.png", "icon-maskable-512.png", "apple-touch-icon.png"];
 
 self.addEventListener("install", (e) => {
@@ -148,11 +165,12 @@ self.addEventListener("push", (e) => {
       tag: "pc-status", icon: "icon-192.png", badge: "icon-192.png", renotify: true, data: { chat: null },
     }));
   }
-  const title = call ? `Missed call from ${from}` : `New message from ${from}`;
   e.waitUntil(
-    Promise.all([self.clients.matchAll({ type: "window", includeUncontrolled: true }), dndNow()]).then(([list, quiet]) => {
+    Promise.all([self.clients.matchAll({ type: "window", includeUncontrolled: true }), dndNow(), notifyPrivacy()]).then(([list, quiet, mode]) => {
       // The open page already shows it.
       if (list.some((c) => c.visibilityState === "visible")) return;
+      // "Nothing": don't say who wrote, even on the lock screen.
+      const title = mode === "none" ? (call ? "Missed call" : "New message") : call ? `Missed call from ${from}` : `New message from ${from}`;
       return self.registration.showNotification(title, {
         silent: quiet,
         body: call ? "Open FreeMessenger to call back." : "Open FreeMessenger to read it.",

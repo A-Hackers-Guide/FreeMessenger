@@ -847,3 +847,97 @@ dialog.picker-dialog { width: 560px; max-width: min(560px, calc(100vw - 32px)); 
 .install-steps { margin: 0 0 12px; padding-left: 22px; display: grid; gap: 6px; font-size: 14px; }
 .install-note { margin: 0 0 12px !important; }
 .install-perks { margin: 0 0 12px; padding-left: 18px; color: var(--muted); font-size: 13px; display: grid; gap: 2px; }
+
+/* ---------- polish.js: edit history, unread line, formatting bar, chat colours, privacy, contrast ---------- */
+.sr-only { position: absolute !important; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap; border: 0; }
+.bubble:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+#messages .meta .edit-history { font-size: inherit; color: inherit; text-decoration: underline; opacity: .9; }
+/* The header's ".me" rule also matched "@you" mentions and put them on their own line. */
+.mention.me { display: inline; font-size: inherit; flex: none; }
+#messages li.mentions-me .bubble { box-shadow: inset 3px 0 0 #f5b400, 0 0 0 1px rgba(245, 180, 0, .45); }
+.bubble blockquote { margin: 2px 0 4px; padding: 2px 0 2px 10px; border-left: 3px solid currentColor; opacity: .85; white-space: pre-wrap; }
+#messages .day.unread-line { background: var(--accent); color: var(--accent-text); border-color: transparent; font-weight: 600; }
+/* "#chat-bg ~ *" made the jump-to-latest button sit in the page flow at the left edge; float it again. */
+#chat-bg ~ .scroll-bottom { position: absolute; }
+.scroll-bottom .unseen { position: absolute; top: -6px; right: -4px; min-width: 20px; height: 20px; padding: 0 5px; border-radius: 10px; background: var(--danger); color: #fff; font-size: 11px; font-weight: 700; display: grid; place-items: center; }
+.scroll-bottom .unseen[hidden] { display: none; }
+
+/* Formatting toolbar above the message box */
+.format-bar { gap: 2px; padding: 4px 8px; overflow-x: auto; }
+.format-bar button:not(.icon) { min-width: 36px; height: 34px; border-radius: 8px; font-size: 15px; color: var(--text); padding: 0 8px; }
+.format-bar button:not(.icon):hover, .format-bar button:not(.icon):focus-visible { background: var(--bg); }
+.format-bar code { font-size: 12px; }
+.format-bar .grow { flex: 1; }
+.mention-list button small { color: var(--muted); font-size: 12px; }
+
+/* Emoji search */
+.emoji-search { margin: 6px 8px 0; border: 1px solid var(--line); border-radius: 10px; padding: 6px 10px; background: var(--bg); outline: none; }
+.emoji-search:focus-visible { outline: 2px solid var(--accent); }
+#emoji-grid .emoji-none { grid-column: 1 / -1; text-align: center; color: var(--muted); }
+
+/* Voice message waveform */
+.file.voice { flex-wrap: wrap; }
+.file.voice audio { flex: 1 1 140px; min-width: 0; }
+.waveform { display: block; flex: 0 0 100%; width: 192px; max-width: 100%; height: 32px; margin: 2px 0 4px; cursor: pointer; color: currentColor; }
+
+/* Edit history, slash commands, pickers */
+.polish-dialog { max-width: 440px; width: calc(100% - 32px); }
+.polish-dialog .row { display: flex; gap: 8px; justify-content: flex-end; margin-top: 14px; }
+.history-list { list-style: none; margin: 8px 0; padding: 0; display: grid; gap: 10px; max-height: 50vh; overflow-y: auto; }
+.history-list li { border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; }
+.history-list small { color: var(--muted); display: block; margin-bottom: 2px; }
+.history-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.commands-dialog .shortcuts { display: grid; grid-template-columns: auto 1fr; gap: 8px 16px; align-items: center; margin: 12px 0; }
+.time-dialog label { display: grid; gap: 6px; }
+.time-pick { border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; background: var(--bg); }
+
+/* Chat colour and pattern */
+.swatches { display: flex; flex-wrap: wrap; gap: 8px; margin: 6px 0 4px; }
+.swatch { width: 36px; height: 36px; border-radius: 50%; border: 2px solid var(--line); }
+.swatch.none { width: auto; padding: 0 12px; border-radius: 18px; font-size: 13px; background: var(--bg); }
+.swatch.on { box-shadow: 0 0 0 3px var(--panel), 0 0 0 5px var(--text); }
+.pattern-picks { display: grid; grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); gap: 8px; margin-top: 6px; }
+.pattern-pick { display: grid; gap: 4px; justify-items: center; padding: 6px; border: 2px solid var(--line); border-radius: 12px; font-size: 12px; }
+.pattern-pick.on { border-color: var(--accent); }
+.pattern-sample { width: 100%; height: 40px; border-radius: 8px; background-color: var(--bg); --pat: rgba(128, 128, 128, .35); }
+#convo #chat-pattern { position: absolute; inset: 0; z-index: 0; pointer-events: none; }
+#chat-pattern { --pat: rgba(128, 128, 128, .16); }
+#convo { --pat: rgba(128, 128, 128, .16); }
+[data-pattern="dots"] { background-image: radial-gradient(var(--pat) 1.6px, transparent 1.8px); background-size: 18px 18px; }
+[data-pattern="grid"] { background-image: linear-gradient(var(--pat) 1px, transparent 1px), linear-gradient(90deg, var(--pat) 1px, transparent 1px); background-size: 24px 24px; }
+[data-pattern="stripes"] { background-image: repeating-linear-gradient(45deg, var(--pat) 0 2px, transparent 2px 14px); }
+[data-pattern="scales"] { background-image: radial-gradient(circle at 50% 100%, transparent 8px, var(--pat) 9px, var(--pat) 10px, transparent 11px); background-size: 22px 11px; }
+[data-pattern="zigzag"] { background-image: linear-gradient(135deg, var(--pat) 25%, transparent 25%), linear-gradient(225deg, var(--pat) 25%, transparent 25%), linear-gradient(315deg, var(--pat) 25%, transparent 25%), linear-gradient(45deg, var(--pat) 25%, transparent 25%); background-position: -12px 0, -12px 0, 0 0, 0 0; background-size: 24px 24px; }
+[data-pattern="checks"] { background-image: linear-gradient(45deg, var(--pat) 25%, transparent 25%, transparent 75%, var(--pat) 75%), linear-gradient(45deg, var(--pat) 25%, transparent 25%, transparent 75%, var(--pat) 75%); background-position: 0 0, 14px 14px; background-size: 28px 28px; }
+[data-pattern="rings"] { background-image: radial-gradient(circle, transparent 6px, var(--pat) 7px, var(--pat) 8px, transparent 9px); background-size: 26px 26px; }
+[data-pattern="weave"] { background-image: linear-gradient(90deg, var(--pat) 50%, transparent 50%), linear-gradient(var(--pat) 50%, transparent 50%); background-size: 20px 6px, 6px 20px; }
+
+/* Swipe to reply / archive */
+#messages li[data-mid], #contacts li[data-id] { touch-action: pan-y; }
+#messages li.swiping, #contacts li.swiping { transition: none; position: relative; }
+#messages li[data-mid], #contacts li[data-id] { transition: transform .18s ease; }
+#messages li[data-swipe]:not([data-swipe=""])::before { content: attr(data-swipe); position: absolute; left: -36px; top: 50%; transform: translateY(-50%); width: 28px; height: 28px; border-radius: 50%; background: var(--accent); color: var(--accent-text); display: grid; place-items: center; font-size: 15px; }
+#contacts li[data-swipe]:not([data-swipe=""])::after { content: attr(data-swipe); position: absolute; top: 50%; transform: translateY(-50%); right: 10px; background: var(--accent); color: var(--accent-text); border-radius: 10px; padding: 2px 8px; font-size: 12px; font-weight: 600; }
+
+/* Hide the screen while the app is in the background (Settings → Privacy) */
+:root[data-shield] body > *:not(#toast):not(script) { filter: blur(22px) saturate(.4); }
+:root[data-shield] body::after { content: "FreeMessenger"; position: fixed; inset: 0; z-index: 999; display: grid; place-items: center; font-weight: 700; font-size: 20px; color: var(--muted); background: rgba(128, 128, 128, .25); }
+
+/* High contrast (Settings, or the device's "increase contrast") */
+:root[data-contrast="high"] { --muted: var(--text); --line: var(--text); }
+:root[data-contrast="high"] #chat-bg, :root[data-contrast="high"] #chat-pattern { display: none; }
+:root[data-contrast="high"] .theirs .bubble { border: 2px solid var(--text); }
+:root[data-contrast="high"] .mine .bubble { border: 2px solid var(--text); }
+:root[data-contrast="high"] :focus-visible { outline: 3px solid var(--text); outline-offset: 2px; box-shadow: 0 0 0 5px var(--accent); }
+:root[data-contrast="high"] a, :root[data-contrast="high"] .link { text-decoration: underline; }
+:root[data-contrast="high"] .menu, :root[data-contrast="high"] dialog { border: 2px solid var(--text); }
+:root[data-contrast="high"] input, :root[data-contrast="high"] textarea, :root[data-contrast="high"] select { border-color: var(--text) !important; }
+:root[data-contrast="high"] #messages .day, :root[data-contrast="high"] #messages .meta { opacity: 1; }
+:root[data-contrast="high"] .spoiler:not(.shown) { outline: 1px dashed var(--text); }
+@media (forced-colors: active) {
+  .bubble, .menu, dialog { border: 1px solid CanvasText; }
+  #chat-bg, #chat-pattern { display: none; }
+}
+:root[data-reducemotion] #messages li[data-mid], :root[data-reducemotion] #contacts li[data-id] { transition: none; }
+.commands-dialog kbd { background: rgba(127,127,127,0.18); border-radius: 5px; padding: 2px 7px; font-size: 13px; white-space: nowrap; }
+.commands-dialog dd { margin: 0; }
