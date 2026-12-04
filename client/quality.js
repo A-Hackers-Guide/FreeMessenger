@@ -228,8 +228,9 @@ export function announce(text) {
 // ---------- offline / reconnecting banner ----------
 
 let netOn = null;         // what the connection last said
+let netWhy = null;        // why it's down, when the app knows: "captive" | "offline" | null
 let everOn = false;
-let shown = null;         // "offline" | "trouble" | "back" | null
+let shown = null;         // "offline" | "trouble" | "captive" | "back" | null
 let offTimer = null, backTimer = null, countTimer = null;
 const banners = [];
 
@@ -253,20 +254,25 @@ function paint(state, retrying) {
   const waiting = state && state !== "back" ? ctx.waiting() : 0;
   const more = waiting ? ` ${waiting === 1 ? "1 message is" : waiting + " messages are"} waiting to send.` : "";
   const text = state === "offline" ? "You're offline. Messages you send will wait here and go out when you're back online." + more
-    : state === "trouble" ? (retrying ? "Trying to reconnect…" : "Can't reach the FreeMessenger server right now. Trying again by itself…") + more
+    : state === "captive" ? (retrying ? "Trying to reconnect…" : "This network is showing its own sign-in page instead of FreeMessenger (common in hotels, airports and schools). Open any web page and sign in to the network; messages wait here and go out after that.") + more
+    : state === "trouble" ? (retrying ? "Trying to reconnect…" : "Can't reach the FreeMessenger server or its backup from this network. Trying again by itself… If this Wi-Fi needs you to sign in first (hotels, airports, schools), open any web page to do that.") + more
     : state === "back" ? "Back online." : "";
   for (const b of banners) {
     b.hidden = !state;
     b.dataset.state = state || "";
-    b.querySelector(".net-icon").textContent = state === "offline" ? "📴" : state === "trouble" ? "⚠️" : "✅";
+    b.querySelector(".net-icon").textContent = state === "offline" ? "📴" : state === "trouble" || state === "captive" ? "⚠️" : "✅";
     b.querySelector(".net-text").textContent = text;
-    b.querySelector(".net-retry").hidden = state !== "trouble" || !!retrying;
+    b.querySelector(".net-retry").hidden = !(state === "trouble" || state === "captive") || !!retrying;
   }
   // "Trying to reconnect…" used to stay for good (and the Try now button
   // hidden) when that try failed, since nothing else repaints while still
   // offline: it goes back to the normal text and button after a while.
-  if (state === "offline" || state === "trouble") countTimer = setInterval(() => { if (shown === state) paint(state); }, retrying ? 10000 : 15000);
+  if (state === "offline" || state === "trouble" || state === "captive") countTimer = setInterval(() => { if (shown === state) paint(state); }, retrying ? 10000 : 15000);
 }
+
+// What the banner says while down: the browser being offline wins, then a
+// sign-in page, then "can't reach".
+export const downState = (onLine, why) => (onLine === false || why === "offline" ? "offline" : why === "captive" ? "captive" : "trouble");
 
 function goingDown() {
   if (offTimer) return;
@@ -274,8 +280,8 @@ function goingDown() {
   offTimer = setTimeout(() => {
     offTimer = null;
     if (netOn) return;
-    const state = navigator.onLine === false ? "offline" : "trouble";
-    if (shown !== state) announce(state === "offline" ? "You're offline. Messages will send when you're back online." : "Can't reach the server. Trying again.");
+    const state = downState(navigator.onLine, netWhy);
+    if (shown !== state) announce(state === "offline" ? "You're offline. Messages will send when you're back online." : state === "captive" ? "This network wants you to sign in first." : "Can't reach the server. Trying again.");
     paint(state);
   }, everOn ? 3000 : 8000);
 }
@@ -287,22 +293,26 @@ function goingDown() {
 let refreshTimer = null;
 export function refreshNet() {
   if (refreshTimer) return;
-  refreshTimer = setTimeout(() => { refreshTimer = null; if (shown === "offline" || shown === "trouble") paint(shown); }, 400);
+  refreshTimer = setTimeout(() => { refreshTimer = null; if (shown === "offline" || shown === "trouble" || shown === "captive") paint(shown); }, 400);
 }
 
-export function net(on) {
+export function net(on, why) {
   netOn = !!on;
+  netWhy = why || null;
   makeBanners();
   if (on) {
     everOn = true;
     clearTimeout(offTimer);
     offTimer = null;
-    if (shown === "offline" || shown === "trouble") {
+    if (shown === "offline" || shown === "trouble" || shown === "captive") {
       paint("back");
       announce("Back online.");
       clearTimeout(backTimer);
       backTimer = setTimeout(() => { if (shown === "back") paint(null); }, 2500);
     } else if (shown !== "back") paint(null);
+  } else if (shown && shown !== "back" && shown !== downState(navigator.onLine, netWhy)) {
+    // Already showing a banner, but now the app knows better why.
+    paint(downState(navigator.onLine, netWhy));
   } else goingDown();
 }
 
@@ -727,7 +737,7 @@ export function init(c) {
   fillWelcomePane();
   window.addEventListener("offline", () => { if (ctx.appVisible()) { announce("You're offline."); paint("offline"); } });
   window.addEventListener("online", () => {
-    if (shown === "offline") paint(netOn ? null : "trouble", true);
+    if (shown === "offline") paint(netOn ? null : downState(true, netWhy === "offline" ? null : netWhy), true);
     ctx.reconnect();
   });
 }

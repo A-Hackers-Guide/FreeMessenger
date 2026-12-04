@@ -3,11 +3,12 @@ import * as Adapt from "./adapt.js";
 import * as E2E from "./crypto.js";
 import * as Vault from "./keyvault.js";
 import { uuid, clear, readFileText, openDialog, closeDialog, copyText, AudioCtx, canCall } from "./compat.js";
-import { request, createConnection } from "./transport.js";
+import { request, createConnection, backoff } from "./transport.js";
 import { store, files } from "./store.js";
 import * as F from "./files.js";
 import * as Push from "./push.js";
 import * as Relays from "./relays.js";
+import * as Ice from "./ice.js";
 import * as Look from "./look.js";
 import * as Admin from "./admin.js";
 import * as Browser from "./browser.js";
@@ -156,8 +157,10 @@ const shortName = (name) => (chats[name] && chats[name].nickname) || Logic.clean
 
 async function api(path, body) {
   let r;
-  try { r = await request(Relays.get() + path, body); } catch { throw new Error("Can't reach the relay. Check your connection."); }
-  if (!r.ok) throw Object.assign(new Error(r.data.error || `Relay error ${r.status}`), { status: r.status });
+  try { r = await request(Relays.get() + path, body); } catch (e) {
+    throw Object.assign(new Error(e && e.captive ? "This network is showing its own sign-in page. Sign in to the network first." : "Can't reach the relay. Check your connection."), { network: true });
+  }
+  if (!r.ok) throw Object.assign(new Error(r.data.error || `Relay error ${r.status}`), { status: r.status, network: r.status >= 500 || r.status === 429 });
   return r.data;
 }
 
@@ -191,6 +194,7 @@ let offlineSince = 0;
 async function connect() {
   if (conn) conn.close();
   conn = null;
+  if (!offlineSince) offlineSince = Date.now();
   const relay = await Relays.pick();
   iceServers = null;
   try {
@@ -210,7 +214,7 @@ async function connect() {
     onState: (on, mode) => {
       if (conn !== c) return;
       setConnected(on, mode);
-      offlineSince = on ? 0 : Date.now();
+      offlineSince = on ? 0 : offlineSince || Date.now();
       if (on) {
         flushOutbox();
         Push.refresh(conn);
@@ -237,22 +241,33 @@ async function connect() {
     onFatal: (message) => toast(message || "This browser's keys don't match your account. Restore your backup file."),
   });
   conn = c;
+  // Never connected yet (no state change to report): the banner still says
+  // what's wrong after a few seconds instead of nothing at all.
+  showNetProblem();
 }
+// Keeps the banner's reason current while down (a sign-in page is only
+// noticed once the first request comes back).
+setInterval(() => { if (me && conn && !conn.ready) showNetProblem(); }, 5000);
 
 let keysMissingShown = false;
 
 // Moves to the home server when it comes back, and to the backup relay when
 // the home server stops answering.
+// While the browser says it's offline nothing would answer: the "online"
+// event reconnects (reconnectNow) instead.
 let switching = false;
 setInterval(async () => {
-  if (!me || !conn || switching) return;
+  if (!me || !conn || switching || navigator.onLine === false) return;
   const stuck = offlineSince && Date.now() - offlineSince > 15e3;
   if (!stuck && Relays.onPrimary()) return;
   switching = true;
   try {
     const before = conn.relay;
     const now = await Relays.pick();
-    if (now !== before || stuck) await connect();
+    // Stuck on the same relay with nothing else answering either: let the
+    // connection keep retrying by itself rather than starting it over.
+    if (now !== before || (stuck && !conn.ready && Relays.lastProblem === null)) await connect();
+    else if (stuck) { conn.wake(); showNetProblem(); }
   } finally {
     switching = false;
   }
@@ -362,6 +377,7 @@ async function sendControl(to, payload) {
   if (r.error) {
     outbox.push({ to, payload });
     saveOutbox();
+    if (TRANSIENT_SEND.test(r.error)) retrySoon();
   }
 }
 const sendControlToChat = (id, payload) => recipients(id).forEach((to) => sendControl(to, withGroup(id, payload)));
@@ -374,13 +390,24 @@ async function handleIncoming(env) {
   let p;
   try {
     p = await E2E.decrypt(me, await getKey(env.from), env.body);
-  } catch {
+  } catch (first) {
     // Maybe they got back in on a new device (new keys). Refresh their key from
     // the server once and retry before giving up.
+    const known = peers[env.from];
     try {
+      if (first && first.network) throw first;
       delete peers[env.from]; savePeers();
       p = await E2E.decrypt(me, await getKey(env.from), env.body);
-    } catch {
+    } catch (e) {
+      if (e && e.network) {
+        // Their key couldn't be fetched (a bad moment on a bad network): not
+        // a reason to throw the message away. Try again in a bit; it also
+        // stays on the relay until it's read.
+        if (known && !peers[env.from]) { peers[env.from] = known; savePeers(); }
+        const tries = (env.keyTries || 0) + 1;
+        if (tries <= 6) setTimeout(() => handleIncoming(Object.assign({}, env, { keyTries: tries })), backoff(tries, { base: 3000, max: 30000 }));
+        return;
+      }
       if (!env.ephemeral) conn.ack([{ id: env.id, ts: env.ts }]);
       return; // not really from them, or corrupted — drop it
     }
@@ -754,16 +781,24 @@ function previewText(m) {
 
 function addMessage(id, m) {
   const list = loadChat(id);
-  list.push(m);
+  // Received ones go in time order: one that came late (through the other
+  // relay, or held up on the way) goes before newer ones.
+  const at = m.mine || m.system ? list.length : Logic.insertAt(list, m.ts);
+  list.splice(at, 0, m);
   saveChat(id, list);
+  const late = at < list.length - 1;
   const c = ensureChat(id);
-  c.last = m.ts;
-  const who = m.mine ? "You: " : isGroup(id) && m.from ? shortName(m.from) + ": " : "";
-  c.preview = m.system ? m.text : who + previewText(m);
+  if (!late) {
+    c.last = m.ts;
+    const who = m.mine ? "You: " : isGroup(id) && m.from ? shortName(m.from) + ": " : "";
+    c.preview = m.system ? m.text : who + previewText(m);
+  }
   if (!m.mine && !m.system && !(active === id && !document.hidden)) c.unread = (c.unread || 0) + 1;
   saveChats();
   renderChats();
-  if (active === id) {
+  if (active === id && late) {
+    openChat(id, { keepScroll: true });
+  } else if (active === id) {
     // Reading further up: stay there and count it on the jump-to-latest button.
     const stay = !m.mine && !m.system && (!win.atEnd || !Polish.nearBottom());
     if (win.atEnd) {
@@ -881,13 +916,14 @@ function sendNow(id, m, fresh) {
   if (link && Relays.onPrimary() && conn && conn.ready) {
     m.status = "sending";
     if (fresh) addMessage(id, m);
-    Promise.race([conn.op("preview", { url: link }), sleep(5000).then(() => ({}))]).then((r) => {
+    // Fetched in this message's turn, so a message sent right after it
+    // still arrives after it.
+    deliver(id, m, () => Promise.race([conn.op("preview", { url: link }), sleep(5000).then(() => ({}))]).then((r) => {
       if (r && r.preview) {
         m.preview = cleanExtras({ preview: r.preview }).preview;
         patchMessage(id, m.mid, { preview: m.preview });
       }
-      deliver(id, m);
-    });
+    }));
     return;
   }
   if (fresh) addMessage(id, m);
@@ -942,59 +978,147 @@ async function sendFile(id, file, extra = {}) {
 }
 
 const delivering = new Set();
+const chatTurns = new Map(); // chat id -> promise of the message ahead finishing its turn
 
 // Sends a message to everyone in its chat who hasn't got it yet.
-async function deliver(id, m) {
-  if (delivering.has(m.mid)) return;
+//
+// One chat's messages go out one after another, in the order they were
+// written (also after being offline, and when the relay says to slow down),
+// so they arrive in that order. A file's pieces don't hold up what comes
+// after it: only its message does. prep runs in this message's turn first.
+function deliver(id, m, prep) {
+  if (delivering.has(m.mid)) return Promise.resolve();
   delivering.add(m.mid);
-  try {
-    const to = m.pendingTo || recipients(id);
-    const base = { mid: m.mid, text: m.text, reply: m.reply, exp: m.exp, preview: m.preview, fwd: m.fwd || undefined,
-      silent: m.silent || undefined, effect: m.effect || undefined, loc: m.loc || undefined, card: m.card || undefined,
-      fc: m.fc ? Fc.messageCard(m.fc) || undefined : undefined };
-    const payload = withGroup(id, m.file
-      ? Object.assign(base, { kind: "file", fid: m.file.fid, name: m.file.name, type: m.file.type, size: m.file.size, n: m.file.n,
-          w: m.file.w, h: m.file.h, voice: m.file.voice, duration: m.file.duration, sticker: m.file.sticker || undefined, once: m.file.once || undefined, vnote: m.file.vnote || undefined,
-          big: m.file.big || undefined })
-      : m.poll ? Object.assign(base, { kind: "poll", poll: { q: m.poll.q, options: m.poll.options, multi: m.poll.multi, quiz: m.poll.quiz } })
-      : m.game ? Object.assign(base, { kind: "game", game: { type: m.game.type, players: [me.username] } })
-      : m.sticker ? Object.assign(base, { kind: "sticker", sticker: { e: m.sticker.e } })
-      : Object.assign(base, { kind: "text" }));
-    const scheduled = m.at && m.at > Date.now() + 5000 && !m.file;
-    let chunks = null;
-    if (m.file && !m.file.big) {
-      const blob = await files.get(m.file.fid);
-      if (!blob) return patchMessage(id, m.mid, { status: "sent", pendingTo: null, failed: true });
-      chunks = await F.toChunks(blob);
-    }
-    const failed = [];
-    const sids = [];
-    for (const name of to) {
-      let r = await sendPayload(name, payload, false, scheduled ? { at: m.at } : {});
-      if (r.scheduled) sids.push(r.sid);
-      if (!r.error && chunks) {
-        for (let i = 0; i < chunks.length && !r.error; i++) {
-          r = await sendPayload(name, withGroup(id, { kind: "chunk", fid: m.file.fid, i, n: chunks.length, type: m.file.type, data: chunks[i] }));
-          if (active === id && i % 4 === 3) showSendProgress(m.mid, (i + 1) / chunks.length);
-        }
-      }
-      if (r.error) failed.push(name);
-    }
-    if (scheduled && !failed.length) return patchMessage(id, m.mid, { status: "scheduled", sids: (m.sids || []).concat(sids), pendingTo: null });
-    patchMessage(id, m.mid, failed.length
-      ? { status: "waiting", pendingTo: failed }
-      : { status: m.status === "delivered" || m.status === "read" ? m.status : "sent", pendingTo: null });
-    if (failed.length) Quality.refreshNet();
-  } finally {
-    delivering.delete(m.mid);
+  const ahead = chatTurns.get(id) || Promise.resolve();
+  let release;
+  const turn = new Promise((r) => { release = r; });
+  const mine = ahead.then(() => turn);
+  chatTurns.set(id, mine);
+  mine.then(() => { if (chatTurns.get(id) === mine) chatTurns.delete(id); });
+  const done = () => { release(); delivering.delete(m.mid); };
+  return ahead
+    .then(() => (prep ? prep() : null)).then(null, () => null)
+    .then(() => deliverNow(id, findMessage(id, m.mid) || m, release))
+    .then(done, (e) => { done(); if (window.console) console.warn("send failed", e); });
+}
+
+// Errors worth trying again by themselves: the connection, not the message.
+const TRANSIENT_SEND = /^(offline|timeout|session|network|relay \d+)$|slow down/i;
+
+async function deliverNow(id, m, release) {
+  // Taken back, still held, or already out (a second call that waited its turn).
+  if (m.deleted || m.status === "held" || m.status === "scheduled" || (!m.pendingTo && (m.status === "sent" || m.status === "delivered" || m.status === "read"))) return;
+  const to = m.pendingTo || recipients(id);
+  const base = { mid: m.mid, text: m.text, reply: m.reply, exp: m.exp, preview: m.preview, fwd: m.fwd || undefined,
+    silent: m.silent || undefined, effect: m.effect || undefined, loc: m.loc || undefined, card: m.card || undefined,
+    fc: m.fc ? Fc.messageCard(m.fc) || undefined : undefined };
+  const payload = withGroup(id, m.file
+    ? Object.assign(base, { kind: "file", fid: m.file.fid, name: m.file.name, type: m.file.type, size: m.file.size, n: m.file.n,
+        w: m.file.w, h: m.file.h, voice: m.file.voice, duration: m.file.duration, sticker: m.file.sticker || undefined, once: m.file.once || undefined, vnote: m.file.vnote || undefined,
+        big: m.file.big || undefined })
+    : m.poll ? Object.assign(base, { kind: "poll", poll: { q: m.poll.q, options: m.poll.options, multi: m.poll.multi, quiz: m.poll.quiz } })
+    : m.game ? Object.assign(base, { kind: "game", game: { type: m.game.type, players: [me.username] } })
+    : m.sticker ? Object.assign(base, { kind: "sticker", sticker: { e: m.sticker.e } })
+    : Object.assign(base, { kind: "text" }));
+  const scheduled = m.at && m.at > Date.now() + 5000 && !m.file;
+  let chunks = null;
+  if (m.file && !m.file.big) {
+    const blob = await files.get(m.file.fid);
+    if (!blob) return patchMessage(id, m.mid, { status: "sent", pendingTo: null, failed: true });
+    chunks = await F.toChunks(blob);
+  }
+  const failed = [];
+  const sids = [];
+  let retry = false;
+  // pieces: name -> how many of the file's pieces that person already has
+  // (their copy of the message went first), so a file picks up where it
+  // stopped after a drop instead of starting over.
+  const pieces = Object.assign({}, m.pieces);
+  const needPieces = [];
+  for (const name of to) {
+    if (chunks && pieces[name] !== undefined) { needPieces.push(name); continue; }
+    const r = await sendPayload(name, payload, false, scheduled ? { at: m.at } : {});
+    if (r.scheduled) sids.push(r.sid);
+    if (r.error) { failed.push(name); if (TRANSIENT_SEND.test(r.error)) retry = true; }
+    else if (chunks) { pieces[name] = 0; needPieces.push(name); }
+  }
+  if (chunks) savePieces(id, m.mid, pieces);
+  // The next message in this chat can go now.
+  release();
+  for (const name of needPieces) {
+    const r = await sendPieces(id, m, name, chunks, pieces[name]);
+    pieces[name] = r.done;
+    savePieces(id, m.mid, pieces);
+    if (r.error) { failed.push(name); if (TRANSIENT_SEND.test(r.error)) retry = true; }
+  }
+  if (scheduled && !failed.length) return patchMessage(id, m.mid, { status: "scheduled", sids: (m.sids || []).concat(sids), pendingTo: null });
+  const cur = findMessage(id, m.mid);
+  if (!cur || cur.deleted) return;
+  patchMessage(id, m.mid, failed.length
+    ? { status: "waiting", pendingTo: failed }
+    : { status: cur.status === "delivered" || cur.status === "read" ? cur.status : "sent", pendingTo: null, pieces: undefined });
+  if (failed.length) {
+    Quality.refreshNet();
+    if (retry) retrySoon();
   }
 }
 
-function flushOutbox() {
+// Up to 4 pieces on the way at once (much faster on slow, far-away
+// networks), starting after the ones that person already has. Returns how
+// many pieces, counted from the first, are now with the relay.
+const PIECES_AT_ONCE = 4;
+async function sendPieces(id, m, name, chunks, from) {
+  let next = from || 0;
+  let done = next;
+  let error = null;
+  let saved = done;
+  const finished = new Set();
+  const worker = async () => {
+    while (next < chunks.length && !error) {
+      const i = next++;
+      const r = await sendPayload(name, withGroup(id, { kind: "chunk", fid: m.file.fid, i, n: chunks.length, type: m.file.type, data: chunks[i] }));
+      if (r.error) { error = error || r.error; return; }
+      finished.add(i);
+      while (finished.has(done)) { finished.delete(done); done++; }
+      if (active === id && done % 4 === 0) showSendProgress(m.mid, done / chunks.length);
+      if (done - saved >= 8) { saved = done; const p = Object.assign({}, (findMessage(id, m.mid) || {}).pieces); p[name] = done; savePieces(id, m.mid, p); }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(PIECES_AT_ONCE, chunks.length - next)) }, worker));
+  return { done, error: done >= chunks.length ? null : error || "offline" };
+}
+
+// Saves a file's progress without redrawing the message.
+function savePieces(id, mid, pieces) {
+  const list = loadChat(id);
+  const m = list.find((x) => x.mid === mid);
+  if (!m) return;
+  m.pieces = pieces;
+  saveChat(id, list);
+}
+
+// Something failed to send while the connection still looks up (a request
+// lost on a bad network, a relay that answered "slow down" too often): try
+// again by itself a little later instead of waiting for the next reconnect.
+let retryTimer = null;
+let retryRound = 0;
+function retrySoon() {
+  if (retryTimer) return;
+  retryTimer = setTimeout(() => {
+    retryTimer = null;
+    if (!online()) return; // the next connection flushes everything anyway
+    retryRound++;
+    flushOutbox(true);
+  }, backoff(retryRound + 1, { base: 2000, max: 30000 }));
+}
+
+function flushOutbox(again) {
+  if (!again) retryRound = 0;
   const queued = outbox;
   outbox = [];
   saveOutbox();
   queued.forEach((item) => sendControl(item.to, item.payload));
+  // Oldest first in every chat (deliver keeps each chat in order).
   for (const id of Object.keys(chats)) {
     for (const m of loadChat(id)) if (m.mine && m.status && (m.status === "sending" || m.status === "waiting")) deliver(id, m);
   }
@@ -1166,11 +1290,13 @@ function renderChats() {
   const ul = $("contacts");
   clear(ul);
   bridgeSoon(); // the Free apps' recent chats (if that's turned on)
-  const all = Object.keys(chats).filter((id) => (chats[id].last || id === active || chats[id].draft) && !!chats[id].locked === showLocked)
+  // Chats without messages yet are listed too, after the ones with messages
+  // (as in "Send to"), except a group only known from a stray message whose
+  // invite hasn't come.
+  const all = Object.keys(chats).filter((id) => (chats[id].last || id === active || chats[id].draft || !chats[id].pending) && !!chats[id].locked === showLocked)
     .filter(matchesFilter);
   const archived = all.filter((id) => chats[id].archived);
-  const ids = all.filter((id) => !!chats[id].archived === showArchived)
-    .sort((a, b) => (chats[b].pinnedChat ? 1 : 0) - (chats[a].pinnedChat ? 1 : 0) || (chats[b].last || 0) - (chats[a].last || 0));
+  const ids = all.filter((id) => !!chats[id].archived === showArchived).sort(Logic.chatOrder(chats, chatTitle));
   if (archived.length || showArchived) {
     const li = document.createElement("li");
     li.className = "archive-row";
@@ -2139,10 +2265,23 @@ function closeChat() {
 
 function setConnected(on, mode) {
   $("conn").className = "dot " + (on ? "on" : "off");
-  $("conn").title = !on ? "Reconnecting…" : mode === "http" ? "Connected (compatibility mode for this network)" : "Connected";
+  const via = on && conn && !Relays.onPrimary() ? " through the backup relay" : "";
+  $("conn").title = !on ? "Reconnecting…" : (mode === "http" ? "Connected (compatibility mode for this network)" : "Connected") + via;
   $("conn").setAttribute("aria-label", $("conn").title);
   $("conn").setAttribute("role", "img");
-  Quality.net(on);
+  Quality.net(on, netProblem());
+}
+
+// Why the app isn't connected, for the banner (quality.js): "captive" when a
+// Wi-Fi sign-in page answers instead of the relays, "offline", or null.
+function netProblem() {
+  if (navigator.onLine === false) return "offline";
+  // Either one noticing a sign-in page is enough (the connection only sees
+  // the relay, which a sign-in page can hide as a plain network error).
+  return (conn && conn.problem === "captive") || Relays.lastProblem === "captive" ? "captive" : null;
+}
+function showNetProblem() {
+  if (!online()) Quality.net(false, netProblem());
 }
 
 // Messages of yours still waiting to go out (shown on the offline banner).
@@ -2153,7 +2292,13 @@ function waitingCount() {
 }
 // "Try now" on the banner, and the browser saying the network is back.
 function reconnectNow() {
-  if (!me || switching || online()) return;
+  // Looks connected: make sure (after a network change an open connection
+  // can be dead without saying so).
+  if (me && online()) return conn.wake();
+  if (!me || switching) return;
+  // The connection retries by itself; this only skips its wait. A fresh
+  // start (which also looks for a better relay) once it's been a while.
+  if (conn && offlineSince && Date.now() - offlineSince < 15e3) return conn.wake();
   switching = true;
   connect().catch(() => {}).then(() => { switching = false; });
 }
@@ -2860,11 +3005,21 @@ const call = { state: "idle", peer: null, id: null, video: false, pc: null, loca
 const earlyIce = new Map();
 let iceServers = null;
 
+// Call relay logins expire, so they're fetched again after a while, and a
+// failed fetch isn't kept (the next call asks again). On the home server the
+// backup relay is asked too: its call relay may work over port 443 on
+// networks that block the home one (ice.js).
+const ICE_FOR_MS = 30 * 60e3;
 async function getIceServers() {
-  if (!iceServers) {
-    try { iceServers = (await api(`/api/ice?u=${me.username}`)).iceServers; } catch { iceServers = [{ urls: "stun:stun.cloudflare.com:3478" }]; }
-  }
-  return iceServers;
+  if (iceServers && Date.now() - iceServers.at < ICE_FOR_MS) return iceServers.list;
+  const ask = (base) => request(`${base}/api/ice?u=${me.username}`, undefined, 8000)
+    .then((r) => (r.ok && r.data && Array.isArray(r.data.iceServers) ? r.data.iceServers : null), () => null);
+  const bases = [Relays.get()];
+  if (Relays.onPrimary() && Relays.BACKUP && Relays.BACKUP !== Relays.get()) bases.push(Relays.BACKUP);
+  const lists = await Promise.all(bases.map(ask));
+  const list = Ice.merge(lists);
+  if (lists.some(Boolean) && list.length) iceServers = { list, at: Date.now() };
+  return list.length ? list : Ice.FALLBACK;
 }
 
 async function getMedia(video) {
@@ -2884,8 +3039,10 @@ async function getMedia(video) {
   }
 }
 
+const CALL_CONNECT_MS = 30000;
 async function makePeerConnection() {
-  const pc = new RTCPeerConnection({ iceServers: await getIceServers() });
+  const iceList = await getIceServers();
+  const pc = new RTCPeerConnection({ iceServers: iceList });
   pc.onicecandidate = (e) => {
     if (!e.candidate) return;
     const c = e.candidate.toJSON ? e.candidate.toJSON()
@@ -2913,10 +3070,28 @@ async function makePeerConnection() {
       showCallControls();
     } else if (s === "disconnected") {
       setCallStatus("Reconnecting…");
-    } else if (s === "failed") {
-      setCallStatus("Couldn't connect");
-      setTimeout(() => endCall(true), 1500);
-    }
+    } else if (s === "failed") giveUp();
+  };
+  // Say why (a network that blocks calls, a call relay out of reach), not just that it failed.
+  let gaveUp = false;
+  const giveUp = () => {
+    if (gaveUp || pc !== call.pc || call.state === "live") return;
+    gaveUp = true;
+    setCallStatus("Couldn't connect");
+    Ice.explain(pc, iceList).then((why) => {
+      if (pc !== call.pc) return;
+      setCallStatus(why);
+      toast(why);
+      setTimeout(() => { if (pc === call.pc) endCall(true); }, 4000);
+    });
+  };
+  // A network that drops every call packet (UDP blocked, nothing else to
+  // try) can leave the browser "checking" forever instead of failing: give
+  // it a fair while once both sides have answered, then say why.
+  let watch = null;
+  pc.onsignalingstatechange = () => {
+    if (watch || pc.signalingState !== "stable" || !pc.remoteDescription) return;
+    watch = setTimeout(() => { if (pc === call.pc && call.state !== "live" && state() !== "connected") giveUp(); }, CALL_CONNECT_MS);
   };
   call.pc = pc;
   call.local.getTracks().forEach((t) => pc.addTrack(t, call.local));

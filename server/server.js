@@ -145,6 +145,12 @@ setInterval(enforceCap, 60e3);
 const sockets = new Map();   // username -> Set of signed-in WebSockets
 const lastPoll = new Map();  // username -> time an HTTP client last polled
 const ephemeral = new Map(); // username -> call signaling waiting for an HTTP client
+// Messages queued for an HTTP client with a time at or before what it has
+// already seen (copied over from the backup relay with their original time,
+// or two in the same millisecond), which its next poll wouldn't ask for:
+// username -> [{ id, ts, at }], handed out once by the next poll.
+const pollLate = new Map();
+const POLL_BYTES = 1536 * 1024; // one poll's answer: small enough for slow, strict networks
 const cfOnline = new Map();  // username -> time the Cloudflare relay said they were connected there
 const challenges = new Map();
 const lastPush = new Map();
@@ -372,7 +378,46 @@ function kick(name, code, reason) {
 
 function enqueue(to, env, via) {
   const r = q("INSERT OR IGNORE INTO queue (id, recipient, ts, env, via) VALUES (?, ?, ?, ?, ?)").run(env.id, to, env.ts, JSON.stringify(env), via || null);
+  if (r.changes > 0 && pollerOnline(to)) {
+    const now = Date.now();
+    const list = (pollLate.get(to) || []).filter((x) => now - x.at < 120e3).slice(-499);
+    list.push({ id: env.id, ts: env.ts, at: now });
+    pollLate.set(to, list);
+  }
   return r.changes > 0;
+}
+
+// One HTTP poll's messages: the ones after the client's cursor, in order, plus
+// any that were queued late (see pollLate), within POLL_BYTES. more: there's
+// another page waiting.
+function pollPage(name, after, now) {
+  const rows = q("SELECT env FROM queue WHERE recipient = ? AND (ts > ? OR (ts = ? AND id > ?)) ORDER BY ts, id LIMIT 200")
+    .all(name, after.ts, after.ts, after.id);
+  const out = [];
+  const ids = new Set();
+  let bytes = 0;
+  let more = rows.length === 200;
+  for (const r of rows) {
+    if (out.length && bytes + r.env.length > POLL_BYTES) { more = true; break; }
+    bytes += r.env.length;
+    const env = JSON.parse(r.env);
+    ids.add(env.id);
+    out.push(env);
+  }
+  const late = (pollLate.get(name) || []).filter((x) => now - x.at < 120e3);
+  pollLate.delete(name);
+  const keep = [];
+  for (const x of late) {
+    if (ids.has(x.id) || x.id === after.id || x.ts > after.ts || (x.ts === after.ts && x.id > after.id)) continue; // seen, or the cursor covers it
+    if (more || bytes > POLL_BYTES) { keep.push(x); continue; }
+    const r = q("SELECT env FROM queue WHERE recipient = ? AND id = ?").get(name, x.id);
+    if (!r) continue; // read already
+    bytes += r.env.length;
+    ids.add(x.id);
+    out.push(JSON.parse(r.env));
+  }
+  if (keep.length) pollLate.set(name, keep);
+  return { messages: out, more };
 }
 
 function archive(from, to, env, escrow, meta) {
@@ -1303,13 +1348,12 @@ async function httpOp(name, msg, ip) {
     if (now - (lastPoll.get(name) || 0) > 60e3) q("UPDATE accounts SET lastSeen = ? WHERE username = ?").run(now, name);
     lastPoll.set(name, now);
     const after = msg.after && Number.isFinite(msg.after.ts) && typeof msg.after.id === "string" ? msg.after : { ts: -1, id: "" };
-    const rows = q("SELECT env FROM queue WHERE recipient = ? AND (ts > ? OR (ts = ? AND id > ?)) ORDER BY ts, id LIMIT 200")
-      .all(name, after.ts, after.ts, after.id);
+    const page = pollPage(name, after, now);
     const eph = (ephemeral.get(name) || []).filter((m) => now - m.ts < 60e3);
     ephemeral.delete(name);
     const events = (pollEvents.get(name) || []).filter((x) => now - x.ts < 120e3).map((x) => x.ev);
     pollEvents.delete(name);
-    return [200, { messages: [...rows.map((r) => JSON.parse(r.env)), ...eph], events }];
+    return [200, { messages: [...page.messages, ...eph], events, ...(page.more ? { more: true } : {}) }];
   }
   if (msg.op === "ack") { ack(name, msg.items); return [200, { ok: true }]; }
   const stored = httpUnlocks.get(msg.token);

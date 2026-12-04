@@ -205,7 +205,7 @@ test("cleanExtras keeps fc only when it validates, and only a fresh clean copy",
 
 test("app.js: a card is checked again wherever it's used, and drawn as text with a registry URL", () => {
   assert.match(fn("cleanExtras"), /Fc\.messageCard\(p\.fc\)/);
-  assert.match(fn("deliver"), /fc: m\.fc \? Fc\.messageCard\(m\.fc\)/);
+  assert.match(fn("deliverNow"), /fc: m\.fc \? Fc\.messageCard\(m\.fc\)/);
   assert.match(fn("sendNow"), /const link = m\.fc \? null : Logic\.firstLink/, "no server link preview for a card");
   assert.match(fn("releaseMessage"), /m\.fc\) deliver/);
   assert.match(fn("previewText"), /if \(m\.fc\) return Fc\.cardLabel\(m\.fc\)/);

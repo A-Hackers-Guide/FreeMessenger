@@ -19,6 +19,7 @@ import {
 } from "./shared.js";
 
 const QUEUE_TTL_MS = 30 * 24 * 3600e3;   // undelivered messages expire after 30 days here
+const POLL_BYTES = 1536 * 1024;          // one HTTP poll's answer at most (at least one message)
 const MAX_QUEUE = 5000;                  // per user, on this backup relay
 const SESSION_TTL_MS = 30 * 24 * 3600e3;
 const MAX_SESSIONS = 20;
@@ -294,6 +295,9 @@ export class User {
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
     this.lastPoll = 0;
     this.ephemeral = [];
+    // Queue keys an HTTP client's cursor has already passed (copied from the
+    // home PC with their original time): handed out once by its next poll.
+    this.late = [];
     this.challenges = new Map();
     this.lastPush = 0;
     this.sinceTrim = 0;
@@ -495,6 +499,7 @@ export class User {
       await this.ctx.storage.put(key, msg);
       this.markDirty();
     }
+    if (this.pollerOnline()) this.late = [...this.late.filter((x) => Date.now() - x.at < 120e3).slice(-499), { key, at: Date.now() }];
     if (++this.sinceTrim >= 50) await this.trimQueue();
     for (const ws of live) ws.send(JSON.stringify({ type: "message", ...msg }));
     if (!online && hint === "msg") this.notify({ kind: "message", from: msg.from }, false);
@@ -766,10 +771,27 @@ export class User {
       const a = msg.after;
       const startAfter = a && Number.isFinite(a.ts) && typeof a.id === "string"
         ? `q:${String(a.ts).padStart(15, "0")}:${a.id}` : undefined;
-      const queued = [...(await this.ctx.storage.list({ prefix: "q:", startAfter, limit: 200 })).values()];
+      const rows = [...(await this.ctx.storage.list({ prefix: "q:", startAfter, limit: 200 })).values()];
+      // Within POLL_BYTES, so a slow or strict network gets it in pieces it can finish.
+      const queued = [];
+      let bytes = 0;
+      let more = rows.length === 200;
+      for (const m of rows) {
+        const n = JSON.stringify(m).length;
+        if (queued.length && bytes + n > POLL_BYTES) { more = true; break; }
+        bytes += n;
+        queued.push(m);
+      }
+      const late = this.late.filter((x) => now - x.at < 120e3 && startAfter && x.key < startAfter);
+      this.late = more ? late : [];
+      if (late.length && !more) {
+        const got = await this.ctx.storage.get(late.slice(0, 128).map((x) => x.key));
+        const have = new Set(queued.map((m) => m.id));
+        for (const m of got.values()) if (!have.has(m.id)) queued.push(m);
+      }
       const live = this.ephemeral.filter((m) => now - m.ts < 60e3);
       this.ephemeral = [];
-      return json({ messages: [...queued, ...live] });
+      return json({ messages: [...queued, ...live], ...(more ? { more: true } : {}) });
     }
     if (msg.op === "ack") { await this.ack(msg.items); return json({ ok: true }); }
     const r = await this.op(msg.op, msg);

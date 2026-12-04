@@ -596,3 +596,29 @@ export function callNotice(mode, locked, name, video) {
   const hide = mode === "none" || !!locked;
   return { title: hide ? "Incoming call" : `${name} is calling`, body: hide ? "Open FreeMessenger to answer." : video ? "Video call" : "Voice call" };
 }
+
+// The chat list's order: pinned chats first, then newest message first, then
+// chats without messages yet, by name (title(id) gives the shown name).
+export function chatOrder(chats, title) {
+  return (a, b) => {
+    const ca = chats[a] || {}, cb = chats[b] || {};
+    const pin = (cb.pinnedChat ? 1 : 0) - (ca.pinnedChat ? 1 : 0);
+    if (pin) return pin;
+    const la = ca.last || 0, lb = cb.last || 0;
+    if (la && lb) return lb - la;
+    if (la || lb) return la ? -1 : 1;
+    const name = (id) => String(title(id)).replace(/^@/, "");
+    return name(a).localeCompare(name(b));
+  };
+}
+
+// Where an incoming message goes in a chat's saved list so it stays in time
+// order: normally at the end; one that comes late (it went through the other
+// relay, or was held up on the way) goes before newer received ones. Never
+// before your own messages or notices: their times come from this device's
+// clock, which may be off from the relay's.
+export function insertAt(list, ts) {
+  let i = list.length;
+  while (i > 0 && !list[i - 1].mine && !list[i - 1].system && (list[i - 1].ts || 0) > ts) i--;
+  return i;
+}
