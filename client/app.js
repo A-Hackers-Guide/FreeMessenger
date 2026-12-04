@@ -28,6 +28,7 @@ import * as Stickers from "./stickers.js";
 import * as Quality from "./quality.js";
 import * as Everyday from "./everyday.js";
 import * as Logic from "./logic.js";
+import * as Fc from "./fccard.js";
 
 window.FM_LOADED = true;
 
@@ -575,6 +576,12 @@ function cleanExtras(p) {
     if (g) out.game = g;
   }
   if (p.card && typeof p.card.u === "string" && USERNAME.test(p.card.u)) out.card = { u: p.card.u };
+  // A Free app card (INTEGRATION.md): checked again here, every time, since a
+  // peer can send anything. Only the clean copy is kept.
+  if (p.kind === "text" && p.fc) {
+    const fc = Fc.messageCard(p.fc);
+    if (fc) out.fc = fc;
+  }
   if (p.kind === "sticker" && p.sticker && typeof p.sticker.e === "string") {
     const known = STICKERS.find((x) => x[0] === p.sticker.e);
     if (known) out.sticker = { e: known[0], anim: known[1] };
@@ -725,6 +732,7 @@ function ensureChat(id) {
 
 function previewText(m) {
   if (m.deleted) return "Message deleted";
+  if (m.fc) return Fc.cardLabel(m.fc) || m.text;
   if (m.poll) return (m.poll.quiz !== undefined ? "🧠 Quiz: " : "📊 ") + m.poll.q;
   if (m.game) return m.game.type === "ttt" ? "❌⭕ Tic-tac-toe" : "🔴🟡 Connect Four";
   if (m.card) return "👤 Contact: @" + m.card.u;
@@ -862,7 +870,8 @@ function sendText(id, text, extra) {
 
 // Sends a saved outgoing text message (fresh, or released from a hold).
 function sendNow(id, m, fresh) {
-  const link = Logic.firstLink(m.text);
+  // A Free app card is its own preview (and the home server never fetches a Free app page).
+  const link = m.fc ? null : Logic.firstLink(m.text);
   // A preview is fetched by the home server, once, and sent inside the
   // message, so the people receiving it never contact the site.
   if (link && Relays.onPrimary() && conn && conn.ready) {
@@ -890,7 +899,7 @@ function releaseMessage(id, mid) {
   if (cur.localAt || cur.missed) patch.ts = Math.max(cur.ts, Date.now() - 1000);
   const m = patchMessage(id, mid, patch);
   if (!m) return;
-  if (m.file || m.poll || m.sticker || m.loc || m.card) deliver(id, m);
+  if (m.file || m.poll || m.sticker || m.loc || m.card || m.fc) deliver(id, m);
   else sendNow(id, m, false);
 }
 
@@ -937,7 +946,8 @@ async function deliver(id, m) {
   try {
     const to = m.pendingTo || recipients(id);
     const base = { mid: m.mid, text: m.text, reply: m.reply, exp: m.exp, preview: m.preview, fwd: m.fwd || undefined,
-      silent: m.silent || undefined, effect: m.effect || undefined, loc: m.loc || undefined, card: m.card || undefined };
+      silent: m.silent || undefined, effect: m.effect || undefined, loc: m.loc || undefined, card: m.card || undefined,
+      fc: m.fc ? Fc.messageCard(m.fc) || undefined : undefined };
     const payload = withGroup(id, m.file
       ? Object.assign(base, { kind: "file", fid: m.file.fid, name: m.file.name, type: m.file.type, size: m.file.size, n: m.file.n,
           w: m.file.w, h: m.file.h, voice: m.file.voice, duration: m.file.duration, sticker: m.file.sticker || undefined, once: m.file.once || undefined, vnote: m.file.vnote || undefined,
@@ -1151,6 +1161,7 @@ let chatFilter = "all";
 function renderChats() {
   const ul = $("contacts");
   clear(ul);
+  bridgeSoon(); // the Free apps' recent chats (if that's turned on)
   const all = Object.keys(chats).filter((id) => (chats[id].last || id === active || chats[id].draft) && !!chats[id].locked === showLocked)
     .filter(matchesFilter);
   const archived = all.filter((id) => chats[id].archived);
@@ -1585,8 +1596,11 @@ function renderMessage(id, m) {
     if (m.loc) bubble.appendChild(locationCard(m.loc));
     if (m.game) bubble.appendChild(Games.render(m.game, me.username, (n) => (n === me.username ? "You" : shortName(n)), (cell) => playMove(id, m.mid, cell)));
     if (m.card) bubble.appendChild(contactCard(m.card.u));
+    if (m.fc) bubble.appendChild(fcCardEl(m.fc));
     if (m.file) renderFile(id, m, bubble);
-    if (m.text) {
+    // A card's own text ("Title", then "Open in FreeX: link") is what the card shows;
+    // any other text that came with it is shown as well.
+    if (m.text && !(m.fc && Fc.isCardText(m.text, m.fc))) {
       const t = document.createElement("div");
       t.className = "text";
       t.dir = "auto"; // Arabic, Hebrew… lines start on the right
@@ -1594,7 +1608,8 @@ function renderMessage(id, m) {
       formatText(t, m.text);
       bubble.appendChild(t);
     }
-    if (m.preview) bubble.appendChild(previewCard(m.preview));
+    if (m.fc) {}
+    else if (m.preview) bubble.appendChild(previewCard(m.preview));
     else { const cards = Tools.linkCards(m); if (cards) bubble.appendChild(cards); }
   }
   li.appendChild(bubble);
@@ -2061,6 +2076,7 @@ function openChat(id, opts = {}) {
   // message and the chat opens at the top of what's drawn.
   document.body.classList.add("in-convo");
   renderHeader();
+  showComposerCard();
   applyChatLook(id);
   if (!isGroup(id) && !isBroadcast(id) && id !== me.username) { refreshProfile(id); refreshPresence(); }
   const list = $("messages");
@@ -2110,6 +2126,7 @@ function closeChat() {
   $("send-text").value = "";
   active = null;
   clearDraft();
+  showComposerCard();
   document.body.classList.remove("in-convo");
   $("convo").hidden = true;
   $("empty").hidden = false;
@@ -2141,6 +2158,7 @@ function updateTitle() {
   const n = Object.keys(chats).reduce((s, id) => s + (chats[id].muted ? 0 : chats[id].unread || 0), 0);
   document.title = n ? `(${n}) FreeMessenger` : "FreeMessenger";
   Push.setBadge(n);
+  bridgeSoon(); // the Free apps' unread badge
 }
 
 let toastTimer;
@@ -2289,7 +2307,7 @@ function openMessageMenu(id, mid, e) {
     toast("Scheduled message cancelled.");
   }, "danger-text");
   if (m.file && m.file.ready) add("Save file", () => saveFile(m.file));
-  if (m.mine && !m.file && canSend) add("Edit", () => startEdit(id, m));
+  if (m.mine && !m.file && !m.fc && canSend) add("Edit", () => startEdit(id, m));
   if (m.history && m.history.length && !m.deleted) add("🕓 Edit history", () => Polish.showHistory(m));
   if (m.mine && canSend) add("Delete for everyone", () => {
     if (!confirm("Delete this message for everyone in the chat?")) return;
@@ -2379,6 +2397,8 @@ function submitMessage() {
     clearDraft();
     return;
   }
+  // A Free app card waiting in the composer goes with whatever you typed.
+  if (composerCard(active)) { if (!$("send-text").disabled) sendComposerCard(text); return; }
   if (!text) return;
   const cmd = text[0] === "/" ? Polish.runSlash(text) : null;
   if (cmd && cmd.handled) {
@@ -2400,7 +2420,7 @@ function composerChanged() {
   ta.style.height = "";
   // Measured only when it's on screen; a hidden box measures zero.
   if (ta.value && ta.scrollHeight) ta.style.height = Math.min(ta.scrollHeight, 160) + "px";
-  const empty = !ta.value.trim();
+  const empty = !ta.value.trim() && !(draft.mode !== "edit" && chats && composerCard(active));
   $("mic-btn").hidden = !empty || draft.mode === "edit" || !F.canRecord();
   $("send-btn").hidden = empty && !$("mic-btn").hidden;
   $("send-btn").textContent = draft.mode === "edit" ? "Save" : "Send";
@@ -3682,6 +3702,7 @@ function openSettings() {
   Polish.fillSettings();
   Tools.fillSettings();
   Everyday.fillSettings();
+  fillFreeAppsSettings();
   openDialog($("settings-dialog"));
   updateLookPreview();
 }
@@ -3821,9 +3842,13 @@ function start() {
   const params = new URLSearchParams(location.search);
   const action = params.get("action");
   const shared = takeShare(params);
-  if (action || shared != null) history.replaceState(null, "", location.pathname + location.hash);
+  const to = params.get("to");
+  if (action || shared != null || to != null) history.replaceState(null, "", location.pathname + location.hash);
   if (action) runAction(action);
-  if (shared) whenUnlocked(() => shareToChat(shared));
+  if (shared) whenUnlocked(() => shareToChat(shared.text, shared.card, to));
+  // After this first run finishes (opening a chat needs the whole app set up).
+  else if (to) setTimeout(() => whenUnlocked(() => openChatToken(to)), 0);
+  publishBridge();
   Quality.maybeTour();
   if (openMessageLink(location.hash)) return;
   if (handleJoinLink(hash)) return;
@@ -3852,16 +3877,276 @@ function isOwnMessageLink(url) {
   return (url.indexOf(SITE_URL) === 0 || url.indexOf(location.origin + location.pathname) === 0) && !!Quality.parseMessageLink(url.slice(url.indexOf("#")));
 }
 
+// ---------- the Free apps: cards, presence bridge, Apps drawer ----------
+//
+// INTEGRATION.md has the whole protocol. Cards are checked again wherever
+// they're used (fccard.js); the page a card opens is always the registered
+// app's folder + its checked route, never an address from the message.
+
+function fcCardEl(card) {
+  const box = document.createElement("div");
+  box.className = "fc-card";
+  const c = Fc.messageCard(card);
+  if (!c) return box;
+  const app = Fc.appInfo(c.app);
+  box.style.setProperty("--fc", app.color);
+  const icon = document.createElement("span");
+  icon.className = "fc-icon";
+  icon.setAttribute("aria-hidden", "true");
+  icon.textContent = c.kind === "event" ? "📅" : app.emoji;
+  const info = document.createElement("span");
+  info.className = "fc-info";
+  const appName = document.createElement("small");
+  appName.className = "fc-app";
+  appName.textContent = app.name;
+  const title = document.createElement("strong");
+  title.dir = "auto";
+  title.textContent = c.title;
+  info.append(appName, title);
+  if (c.subtitle) {
+    const s = document.createElement("span");
+    s.dir = "auto";
+    s.textContent = c.subtitle;
+    info.appendChild(s);
+  }
+  if (c.kind === "event") {
+    const ev = Fc.eventLine(c);
+    if (ev.when) { const w = document.createElement("span"); w.className = "fc-when"; w.textContent = "🕒 " + ev.when; info.appendChild(w); }
+    if (ev.where) { const w = document.createElement("span"); w.className = "fc-when"; w.dir = "auto"; w.textContent = "📍 " + ev.where; info.appendChild(w); }
+  }
+  if (c.app === "games" && c.data && typeof c.data.score === "number" && c.data.score > 0) {
+    const s = document.createElement("span");
+    s.className = "fc-when";
+    s.textContent = "🏆 Beat " + Math.round(c.data.score).toLocaleString();
+    info.appendChild(s);
+  }
+  const open = document.createElement("a");
+  open.className = "fc-open";
+  open.href = Fc.cardUrl(c);
+  open.target = "_blank";
+  open.rel = "noopener noreferrer";
+  // An event from FreeNotes: its route shows the event there, and FreeNotes
+  // asks before saving it.
+  open.textContent = c.kind === "event" && c.app === "notes" ? "📅 Add to my calendar" : "Open in " + app.name;
+  open.onclick = (e) => e.stopPropagation();
+  box.append(icon, info, open);
+  return box;
+}
+
+// The card waiting in the composer of a chat (chats[id].draftCard), shown as
+// a chip with a remove button. Nothing is sent until you tap Send.
+const composerCard = (id) => (id && chats[id] ? Fc.messageCard(chats[id].draftCard) : null);
+function setComposerCard(id, card) {
+  if (!chats[id]) return;
+  const c = card ? Fc.messageCard(card) : null;
+  chats[id].draftCard = c || undefined;
+  saveChats();
+  if (id === active) showComposerCard();
+}
+function showComposerCard() {
+  const chip = $("fc-chip");
+  const c = composerCard(active);
+  chip.hidden = !c;
+  clear(chip);
+  if (c) {
+    const app = Fc.appInfo(c.app);
+    chip.style.setProperty("--fc", app.color);
+    const icon = document.createElement("span");
+    icon.className = "fc-icon";
+    icon.setAttribute("aria-hidden", "true");
+    icon.textContent = c.kind === "event" ? "📅" : app.emoji;
+    const t = document.createElement("div");
+    const what = document.createElement("strong");
+    what.textContent = app.name;
+    const title = document.createElement("span");
+    title.dir = "auto";
+    title.textContent = c.title + (c.subtitle ? " · " + c.subtitle : "");
+    t.append(what, title);
+    const x = document.createElement("button");
+    x.type = "button";
+    x.className = "icon small-icon";
+    x.setAttribute("aria-label", "Remove " + c.title);
+    x.title = "Don't send this";
+    x.textContent = "✕";
+    x.onclick = (e) => { e.stopPropagation(); setComposerCard(active, null); };
+    chip.append(icon, t, x);
+  }
+  composerChanged();
+}
+// Send: whatever you typed goes first, then the card (its text is made from
+// the card, so the two can't disagree; older apps show that text).
+function sendComposerCard(text) {
+  const id = active;
+  const card = composerCard(id);
+  if (!card) return false;
+  chats[id].draftCard = undefined;
+  $("send-text").value = "";
+  chats[id].draft = chats[id].draftReply = undefined;
+  const opts = pendingSend;
+  pendingSend = null;
+  if (text) sendText(id, Quality.clip(text, 8000), opts);
+  sendText(id, Fc.cardToText(card), Object.assign({ fc: card }, opts && opts.silent ? { silent: true } : {}));
+  showComposerCard();
+  return true;
+}
+
+// Chat tokens: random per-device names for chats, used by the bridge and by
+// ?to= links. Kept in fm.fcTokens, so signing out forgets them.
+const fcTokens = Fc.chatTokens(() => store.get("fcTokens", {}), (t) => store.set("fcTokens", t));
+function chatForToken(token) {
+  const id = fcTokens.chatFor(token);
+  const c = id && chats && chats[id];
+  return c && !c.left && !c.blocked && !(c.locked && !showLocked) ? id : null;
+}
+
+// The presence bridge: signed in or not, the unread total, and (only if you
+// turn it on) names and small pictures of up to 8 recent chats. Never
+// usernames, message text, keys or contacts.
+let fcBridgeChannel = null;
+try { if (typeof BroadcastChannel === "function") fcBridgeChannel = new BroadcastChannel(Fc.BRIDGE_CHANNEL); } catch { fcBridgeChannel = null; }
+const fcBridge = Fc.bridgePublisher({ storage: window.localStorage, channel: fcBridgeChannel });
+const bridgeOpts = () => ({ share: settings.fcBridge !== false, chats: settings.fcBridge !== false && settings.fcChats === true });
+const unreadTotal = () => Object.keys(chats || {}).reduce((s, id) => s + (chats[id].muted ? 0 : chats[id].unread || 0), 0);
+function bridgeChats() {
+  const out = [];
+  for (const { id } of chatChoices()) {
+    if (out.length >= 8) break;
+    const c = chats[id];
+    if (!c || c.left || c.blocked || c.locked || c.archived || id === me.username || isBroadcast(id)) continue;
+    // A name people chose (nickname, display name or group name); a chat
+    // that only has a username is left out.
+    const name = isGroup(id) ? Logic.cleanName(c.name, 40) : c.nickname || Logic.cleanName(profileOf(id).display, 40);
+    if (!name) continue;
+    out.push({ token: fcTokens.tokenFor(id), name, avatar: Fc.bridgeAvatar(isGroup(id) ? c.photo : profileOf(id).avatar) });
+  }
+  return out;
+}
+function publishBridge() {
+  clearTimeout(bridgeTimer);
+  if (!me) return;
+  fcTokens.prune((id) => !!chats[id]);
+  const opts = bridgeOpts();
+  fcBridge.publish({ signedIn: true, unread: unreadTotal(), chats: opts.chats ? bridgeChats() : undefined }, opts);
+}
+var bridgeTimer = null; // var: renderChats may run before this line does
+function bridgeSoon() {
+  clearTimeout(bridgeTimer);
+  bridgeTimer = setTimeout(publishBridge, 1000);
+}
+// Keeps `at` fresh while the app is open (FreeCore treats old data as absent).
+setInterval(() => { if (me) publishBridge(); }, 60e3);
+function fillFreeAppsSettings() {
+  $("set-fc-bridge").checked = settings.fcBridge !== false;
+  $("set-fc-chats").checked = settings.fcChats === true;
+  $("set-fc-chats").disabled = settings.fcBridge === false;
+}
+$("set-fc-bridge").onchange = $("set-fc-chats").onchange = () => {
+  settings.fcBridge = $("set-fc-bridge").checked;
+  settings.fcChats = $("set-fc-chats").checked;
+  store.set("settings", settings);
+  fillFreeAppsSettings();
+  publishBridge();
+};
+
+// The Apps drawer: open a Free app in pick mode; the card it hands back lands
+// in this chat's composer. Only from this site, only the window we opened
+// (or the fc-pick channel), only the id we made, once, within 10 minutes.
+const fcPicks = Fc.pickReceiver({ origin: location.origin });
+let fcPickPoll = 0;
+function stopPickWatch() { clearInterval(fcPickPoll); fcPickPoll = 0; }
+function onPickResult(r) {
+  if (!r) return;
+  stopPickWatch();
+  if (r.cancel) return;
+  if (!chats[r.chat] || !me) return;
+  try { window.focus(); } catch {}
+  whenUnlocked(() => putInComposer(r.chat, Fc.cardToText(r.card), r.card));
+}
+try {
+  if (typeof BroadcastChannel === "function") new BroadcastChannel(Fc.PICK_CHANNEL).onmessage = (e) => onPickResult(fcPicks.handle(e && e.data));
+} catch {}
+window.addEventListener("message", (e) => { if (fcPicks.pending()) onPickResult(fcPicks.handle(e.data, { origin: e.origin, source: e.source })); });
+function startPick(appId) {
+  const chat = active;
+  if (!chat) return;
+  const p = fcPicks.start(appId, chat);
+  if (!p) return;
+  let w = null;
+  try { w = window.open(p.url, "_blank"); } catch { w = null; }
+  if (!w) { fcPicks.end(); return toast("The app couldn't open. Allow new windows for this site, then try again."); }
+  fcPicks.setWindow(w);
+  stopPickWatch();
+  let closedAt = 0;
+  fcPickPoll = setInterval(() => {
+    const cur = fcPicks.pending();
+    if (fcPicks.expired() || !cur || cur.id !== p.id) return stopPickWatch();
+    let closed = false;
+    try { closed = w.closed; } catch {}
+    // Closed without an answer: a late channel message still counts for a moment.
+    if (closed && !closedAt) closedAt = Date.now();
+    if (closedAt && Date.now() - closedAt > 1500) { fcPicks.end(); stopPickWatch(); }
+  }, 500);
+}
+function openAppsDrawer() {
+  if (!active) return;
+  const d = document.createElement("dialog");
+  d.className = "fc-apps-dialog";
+  d.setAttribute("aria-label", "From a Free app");
+  const h = document.createElement("h2");
+  h.textContent = "From a Free app";
+  const p = document.createElement("p");
+  p.className = "fine";
+  p.textContent = "Pick something in the app. It comes back here for you to check before you send it.";
+  const grid = document.createElement("div");
+  grid.className = "fc-apps";
+  const close = () => { try { closeDialog(d); } catch {} if (d.parentNode) d.parentNode.removeChild(d); };
+  for (const a of Fc.PICK_APPS) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "fc-app-btn";
+    b.style.setProperty("--fc", a.color);
+    const i = document.createElement("span");
+    i.className = "fc-icon";
+    i.setAttribute("aria-hidden", "true");
+    i.textContent = a.emoji;
+    const n = document.createElement("span");
+    n.textContent = a.name;
+    b.append(i, n);
+    b.onclick = (e) => { e.stopPropagation(); close(); startPick(a.id); };
+    grid.appendChild(b);
+  }
+  const row = document.createElement("div");
+  row.className = "row";
+  const cancel = document.createElement("button");
+  cancel.type = "button";
+  cancel.className = "ghost";
+  cancel.textContent = "Cancel";
+  cancel.onclick = (e) => { e.stopPropagation(); close(); };
+  row.appendChild(cancel);
+  d.append(h, p, grid, row);
+  d.addEventListener("click", (e) => e.stopPropagation());
+  d.addEventListener("cancel", (e) => { e.preventDefault(); close(); });
+  document.body.appendChild(d);
+  openDialog(d);
+}
+$("attach-fc-btn").onclick = () => { $("attach-menu").hidden = true; openAppsDrawer(); };
+
 // ---------- links from other apps and the home screen ----------
 //
 // ?action=new|saved|group|calls  home-screen / Dock shortcuts (manifest.webmanifest)
 // ?share=<text>                  "Send to FreeMessenger" from the other Free apps
+//   &card=<base64url JSON>       ... with a Free app card (fccard.js); a valid
+//                                card wins over the text, which is made from it
+//   &to=<chat token>             ... with that chat suggested in "Send to…"
+// ?to=<chat token>               open that chat (links from the Free apps' hub)
 // ?title=&text=&url=             the phone's share sheet (manifest share_target)
 // Signed out, a share waits in this tab until you sign in. Installed apps
 // that are already open get these through launchQueue instead of a reload.
 
 const LAUNCH_HREF = location.href;
 const SHARE_KEY = "fm.pendingShare";
+const SHARE_CARD_KEY = "fm.pendingShareCard";
+const sharedCardFrom = (params) => (params.get("card") != null ? Fc.decodeCardParam(params.get("card")) : null);
 
 function sharedTextFrom(params) {
   if (params.get("share") != null) return params.get("share");
@@ -3873,21 +4158,38 @@ function sharedTextFrom(params) {
   return parts.length ? parts.join("\n") : null;
 }
 
-// The text shared by this launch (or one still waiting from before sign-in).
+// What this launch shares (or what's still waiting from before sign-in):
+// { text, card } or null. With a valid card the text is the card's own.
 function takeShare(params) {
   let text = sharedTextFrom(params);
+  let card = sharedCardFrom(params);
   try {
-    if (text == null) text = sessionStorage.getItem(SHARE_KEY);
+    if (text == null && !card) {
+      text = sessionStorage.getItem(SHARE_KEY);
+      card = Fc.validateCard(sessionStorage.getItem(SHARE_CARD_KEY) || "");
+    }
     sessionStorage.removeItem(SHARE_KEY);
+    sessionStorage.removeItem(SHARE_CARD_KEY);
   } catch {}
-  return text ? String(text).slice(0, 8000) : null;
+  if (card) return { text: Fc.cardToText(card), card };
+  return text ? { text: String(text).slice(0, 8000), card: null } : null;
 }
 
 function rememberShare(params) {
   const text = sharedTextFrom(params);
-  if (!text) return false;
-  try { sessionStorage.setItem(SHARE_KEY, text.slice(0, 8000)); } catch {}
+  const card = sharedCardFrom(params);
+  if (!text && !card) return false;
+  try {
+    if (text) sessionStorage.setItem(SHARE_KEY, text.slice(0, 8000));
+    if (card) sessionStorage.setItem(SHARE_CARD_KEY, JSON.stringify(card));
+  } catch {}
   return true;
+}
+
+// ?to=<token> on its own: open that chat (an unknown or old token does nothing).
+function openChatToken(to) {
+  const id = chatForToken(to);
+  if (id) openChat(id);
 }
 
 function runAction(action) {
@@ -3911,8 +4213,11 @@ function whenUnlocked(fn) {
 
 // "Send to…": pick a chat (recent first, searchable) and the text lands in
 // its message box, ready to check and send. Never sends by itself.
-function shareToChat(text) {
-  const short = text.length > 140 ? text.slice(0, 137) + "…" : text;
+// card: a checked Free app card (it lands as a chip, the text isn't used);
+// to: a chat token from the Free apps, that chat is offered first.
+function shareToChat(text, card, to) {
+  const short = card ? Fc.cardLabel(card) : text.length > 140 ? text.slice(0, 137) + "…" : text;
+  const suggested = to ? chatForToken(to) : null;
   openPicker({
     title: "Send to…",
     intro: "“" + short + "”",
@@ -3922,20 +4227,26 @@ function shareToChat(text) {
     items: (q) => {
       const ids = chatChoices().map((c) => c.id).filter((id) => !chats[id].left && !chats[id].blocked);
       if (ids.indexOf(me.username) === -1) ids.push(me.username);
-      const list = ids.map((id) => ({ label: chatTitle(id), hint: chats[id] ? chats[id].preview || "" : "", keywords: [id], avatar: (el) => fillAvatar(el, id), run: () => putInComposer(id, text) }));
+      if (suggested && !q.trim()) { const i = ids.indexOf(suggested); if (i !== -1) ids.splice(i, 1); ids.unshift(suggested); }
+      const list = ids.map((id) => ({ label: chatTitle(id), hint: id === suggested && !q.trim() ? "Suggested" : chats[id] ? chats[id].preview || "" : "", keywords: [id], avatar: (el) => fillAvatar(el, id), run: () => putInComposer(id, text, card) }));
       const name = q.trim().toLowerCase().replace(/^@/, "");
       if (USERNAME.test(name) && name !== me.username && !chats[name])
-        list.push({ label: "New chat with @" + name, icon: "＋", always: true, run: () => openContact(name).then(() => { if (active === name) putInComposer(name, text); }) });
+        list.push({ label: "New chat with @" + name, icon: "＋", always: true, run: () => openContact(name).then(() => { if (active === name) putInComposer(name, text, card); }) });
       return list;
     },
   });
 }
 
-function putInComposer(id, text) {
+function putInComposer(id, text, card) {
   if (!chats[id]) ensureChat(id);
   openChat(id);
   const ta = $("send-text");
   if (ta.disabled) return toast("You can't send messages in this chat.");
+  if (card && Fc.messageCard(card)) {
+    setComposerCard(id, card);
+    try { ta.focus(); } catch {}
+    return toast("Ready to send: check it, add a message if you like, then tap Send.");
+  }
   ta.value = ta.value.trim() ? ta.value.replace(/\s+$/, "") + "\n" + text : text;
   composerChanged();
   saveComposerDraft();
@@ -4033,7 +4344,7 @@ $("send-text").onkeydown = (e) => {
     clearDraft();
     saveDraftSoon();
   } else if (e.key === "ArrowUp" && !$("send-text").value && active) {
-    const last = loadChat(active).slice().reverse().find((m) => m.mine && !m.file && !m.deleted && !m.system);
+    const last = loadChat(active).slice().reverse().find((m) => m.mine && !m.file && !m.fc && !m.deleted && !m.system);
     if (last) { e.preventDefault(); startEdit(active, last); }
   }
 };
@@ -4313,7 +4624,7 @@ Tools.init({
   editLast: () => {
     const c = chats[active];
     if (!c || c.left || c.blocked) return;
-    const last = loadChat(active).slice().reverse().find((m) => m.mine && !m.file && !m.deleted && !m.system && m.status !== "scheduled");
+    const last = loadChat(active).slice().reverse().find((m) => m.mine && !m.file && !m.fc && !m.deleted && !m.system && m.status !== "scheduled");
     if (last) startEdit(active, last); else toast("Nothing of yours to edit here.");
   },
   toggleMute: (id) => {
@@ -4426,6 +4737,7 @@ if (/source=(android|app)/.test(location.search) || (window.matchMedia && window
 $("logout-btn").onclick = async () => {
   if (!confirm("Sign out of this browser? Your account only comes back with your backup file. Messages saved here will be removed.")) return;
   await Push.disable(conn);
+  fcBridge.clear(); // the Free apps forget this account too
   store.clearAll();
   await files.clearAll();
   await Vault.clear();
@@ -4465,9 +4777,13 @@ if (window.launchQueue && window.launchQueue.setConsumer) {
     try { params = new URL(p.targetURL).searchParams; } catch { return; }
     if (!me) { if (rememberShare(params)) $("invite-note").textContent = "Sign in or create an account, then pick who to send your shared text to."; return; }
     const shared = sharedTextFrom(params);
+    const card = sharedCardFrom(params);
+    const to = params.get("to");
     if (params.get("action")) runAction(params.get("action"));
     if (params.get("open") && chats[params.get("open")]) openChat(params.get("open"));
-    if (shared) whenUnlocked(() => shareToChat(shared.slice(0, 8000)));
+    if (card) whenUnlocked(() => shareToChat(Fc.cardToText(card), card, to));
+    else if (shared) whenUnlocked(() => shareToChat(shared.slice(0, 8000), null, to));
+    else if (to) whenUnlocked(() => openChatToken(to));
   });
 }
 
@@ -4485,10 +4801,12 @@ if (me) {
   $("welcome").hidden = false;
   const hash = location.hash.slice(1).toLowerCase();
   if (USERNAME.test(hash)) $("invite-note").textContent = `@${hash} invited you. Pick a username to message them.`;
+  // Nobody is signed in here: the Free apps shouldn't show an old unread count.
+  try { if (localStorage.getItem(Fc.BRIDGE_KEY) != null) fcBridge.clear(); } catch {}
   // Shared from another app before signing in: keep it for after.
   if (rememberShare(new URLSearchParams(location.search))) {
     $("invite-note").textContent = "Sign in or create an account, then pick who to send your shared text to.";
-    const keep = location.search.slice(1).split("&").filter((kv) => kv && !/^(share|title|text|url)=/.test(kv)).join("&");
+    const keep = location.search.slice(1).split("&").filter((kv) => kv && !/^(share|card|to|title|text|url)=/.test(kv)).join("&");
     history.replaceState(null, "", location.pathname + (keep ? "?" + keep : "") + location.hash);
   }
   // Sign-ups may need an invite code or the admin's approval.
@@ -4785,7 +5103,9 @@ $("forward-send").onclick = async () => {
       continue; // a game belongs to its chat's players
     } else {
       // Locations and contact cards used to arrive as empty messages.
-      sendSpecial(to, { text: m.text, preview: m.preview, loc: m.loc ? Object.assign({}, m.loc) : undefined, card: m.card ? { u: m.card.u } : undefined, fwd: true }, keep);
+      const fc = m.fc ? Fc.messageCard(m.fc) : null;
+      if (fc) sendSpecial(to, { text: Fc.cardToText(fc), fc, fwd: true }, keep);
+      else sendSpecial(to, { text: m.text, preview: m.preview, loc: m.loc ? Object.assign({}, m.loc) : undefined, card: m.card ? { u: m.card.u } : undefined, fwd: true }, keep);
     }
   }
   const n = forwarding.list.length;

@@ -154,3 +154,38 @@ Links FreeCore makes from it: `/FreeMessenger/?action=new` (exists),
 9. Tests: the FreeCore card vectors (`FreeCore/tools/test-messenger-bridge.test.mjs`
    has hostile routes and payloads to reuse), receiving a hostile `fc`, the bridge
    never containing a username or message text, pick id/origin/timeout checks.
+
+## Phase 3 status (messenger side)
+
+Code: `fccard.js` (the messenger's own copy of the card rules and app registry,
+chat tokens, bridge publisher, pick receiver; no DOM, no network) and the "Free
+apps" section of `app.js`. Tests: `node --test tests/fccard.test.mjs` (runs this
+copy and `FreeCore/core/messenger.js` on the same vectors and 4000 fuzz cases
+when FreeCore sits next to this repo; skips only those parity tests otherwise).
+
+- Done: 1 (`?share=&card=`, kept across sign-in in `fm.pendingShareCard`), 2
+  (`fc` in `deliver()` and forwarding, no link preview), 3 (`cleanExtras` keeps
+  only `Fc.messageCard(p.fc)`, an object, on `kind: "text"`; card bubble; the
+  card's own text is hidden under it, any other text is shown; chat list,
+  notifications and search use `"🗺 Title"` / the text), 4 (`?to=`), 5 (bridge:
+  `{ v, at, signedIn, unread, chats? }`, refreshed every minute while open,
+  rewritten when `at` is 5 min old; Settings → Free apps; cleared on sign-out and
+  on a signed-out load), 6 (attach menu → **From a Free app**), 7 (event cards).
+- Chat tokens live in `fm.fcTokens` (20 random characters each), so they go with
+  the account on sign-out. Recent chats only list chats with a name the user chose
+  (nickname, display name, group name); a chat known only by its username is left
+  out. Avatars: `data:image/(png|jpeg|webp);base64` ≤ 24 KB, else none.
+- A card from the composer is sent as its own message (`text: cardToText(card)`,
+  `fc`); anything typed next to it goes first as a normal message. Card messages
+  can't be edited (the text would stop matching the card).
+- Event cards: `data.start` / `data.end` are a number (ms) or an ISO date /
+  date-time; `tz` an IANA zone (shown when valid); `allDay`, `where`. The button is
+  **Add to my calendar** when the card's app is `notes`, else **Open in FreeX**.
+- Not done: 8, `fc-sync`. The transport fits (the Loft's ephemeral messages), but
+  nothing on the FreeCore side speaks `BroadcastChannel("fc-sync")` yet (no
+  FreeVideo/FreeMusic code announces a `sid` or relays `peerMessage`s), so there
+  is nothing to relay to and nothing to test against. When FreeVideo/FreeMusic add
+  the app half, the messenger half is: accept `{ kind: "fc-sync", app, sid, m }`
+  only in the active chat for a session the user started or accepted, re-check `m`
+  with FreeVideo's `peerMessage` rules (a copy here, like `fccard.js`), relay both
+  ways at ≤ 30/s, stop on chat close, tab close or 30 s of silence.

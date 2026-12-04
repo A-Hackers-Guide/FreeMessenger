@@ -1173,3 +1173,24 @@ body.picking #messages li[data-mid] .bubble { position: relative; }
 /* Remote-access banner (computers.js shows it with style.display = "block"). */
 .remote-banner { display: none; position: fixed; top: 0; left: 0; right: 0; background: #f97316; color: white; padding: 8px; text-align: center; z-index: 9999; font-weight: 600; }
 .remote-banner button { margin-left: 12px; padding: 4px 12px; background: rgba(255,255,255,0.2); border: 1px solid white; color: white; border-radius: 4px; cursor: pointer; }
+
+/* Free app cards (fccard.js): the app's colour comes from the messenger's own registry copy. */
+.fc-card { --fc: var(--accent); display: grid; grid-template-columns: auto 1fr; gap: 4px 10px; align-items: start; min-width: 220px; max-width: 360px; margin: 2px 0 4px; padding: 8px 10px; border-radius: 12px; border-left: 4px solid var(--fc); background: rgba(127, 127, 127, .12); }
+.fc-card .fc-icon { width: 36px; height: 36px; border-radius: 10px; display: grid; place-items: center; background: var(--fc); font-size: 20px; line-height: 1; }
+.fc-card .fc-info { display: grid; min-width: 0; gap: 1px; }
+.fc-card .fc-app { font-size: 11px; font-weight: 700; color: var(--fc); text-transform: uppercase; letter-spacing: .03em; }
+.mine .fc-card .fc-app { color: inherit; opacity: .85; }
+.fc-card strong { font-size: 15px; overflow-wrap: anywhere; }
+.fc-card .fc-info > span { font-size: 13px; opacity: .85; overflow-wrap: anywhere; }
+.fc-card .fc-when { font-weight: 600; opacity: 1 !important; }
+.fc-card .fc-open { grid-column: 1 / -1; justify-self: start; margin-top: 6px; padding: 6px 12px; border-radius: 999px; background: var(--fc); color: #fff !important; font-size: 14px; font-weight: 600; text-decoration: none !important; }
+.fc-chip { --fc: var(--accent); }
+.fc-chip > div { border-left-color: var(--fc); }
+.fc-chip > div strong { color: var(--fc); }
+.fc-chip > div span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fc-chip .fc-icon { width: 32px; height: 32px; border-radius: 9px; display: grid; place-items: center; background: var(--fc); font-size: 18px; flex: none; }
+.fc-apps-dialog { max-width: 520px; width: calc(100vw - 32px); }
+.fc-apps { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 10px; margin: 12px 0; }
+.fc-app-btn { --fc: var(--accent); display: grid; justify-items: center; gap: 6px; padding: 10px 4px; border-radius: 14px; border: 1px solid var(--line); background: var(--panel); font-size: 13px; }
+.fc-app-btn .fc-icon { width: 44px; height: 44px; border-radius: 12px; display: grid; place-items: center; background: var(--fc); font-size: 24px; }
+.fc-app-btn:hover, .fc-app-btn:focus-visible { border-color: var(--fc); }

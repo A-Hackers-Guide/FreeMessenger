@@ -198,6 +198,7 @@
           <button type="button" id="attach-doodle-btn">✏️ Doodle</button>
           <button type="button" id="attach-game-btn">🎮 Game</button>
           <button type="button" id="attach-contact-btn">👤 Contact</button>
+          <button type="button" id="attach-fc-btn">🧩 From a Free app</button>
           <button type="button" id="attach-poll-btn">📊 Poll</button>
           <button type="button" id="attach-loc-btn">📍 Location</button>
           <button type="button" id="attach-schedule-btn">⏰ Schedule a message</button>
@@ -217,6 +218,7 @@
           <span class="grow"></span>
           <button type="button" id="format-close" class="icon small-icon" aria-label="Hide formatting" title="Hide formatting">✕</button>
         </div>
+        <div id="fc-chip" class="subbar draft fc-chip" role="group" aria-label="Ready to send" hidden></div>
         <form id="send-form" class="composer">
           <button type="button" id="attach-btn" class="icon" aria-label="Attach, poll or schedule" title="Attach, poll or schedule">
             <svg viewBox="0 0 24 24"><path d="M16.5 6.5l-7.8 7.8a2 2 0 002.8 2.8l7.8-7.8a4 4 0 00-5.7-5.7l-7.8 7.8a6 6 0 008.5 8.5l6.4-6.4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
@@ -345,6 +347,9 @@
       <select id="set-notify-preview"><option value="full">Name and message</option><option value="name">Name only</option><option value="none">Nothing ("New message")</option></select>
     </label>
     <label class="setting"><span>Hide my chats when I switch apps (blurs the screen in the app switcher)</span><input type="checkbox" id="set-shield"></label>
+    <h3 class="settings-head">Free apps</h3>
+    <label class="setting"><span>Show unread count in other Free apps</span><input type="checkbox" id="set-fc-bridge"></label>
+    <label class="setting"><span>Show recent chats in other Free apps (chat names and small pictures only, never messages)</span><input type="checkbox" id="set-fc-chats"></label>
     <h3 class="settings-head">Do Not Disturb</h3>
     <div class="setting"><span><input type="checkbox" id="set-dnd"> Silence notifications from</span><span><input type="time" id="set-dnd-from"> to <input type="time" id="set-dnd-to"></span></div>
     <p class="fine">@mentions still notify you in muted groups. Keyboard: Ctrl/⌘+K go to any chat or action, Ctrl/⌘+E message box (twice: emoji), Alt+↑/↓ switch chats, ? for all shortcuts. Long-press or right-click Send for silent sending and effects. Formatting: **bold**, _italic_, ~strike~, `code`, ||spoiler||, "&gt; " for a quote (or select text for the toolbar). Type / for commands like /shrug and /me.</p>
