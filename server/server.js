@@ -313,7 +313,7 @@ function banRequest(r, why) {
 }
 
 function tellOwners(payload) {
-  for (const name of ADMINS) pushEvent(name, payload);
+  for (const name of ADMINS) { pushEvent(name, payload); fwdTell(name, payload); }
 }
 
 // ---------- open admin sessions ----------
@@ -849,6 +849,7 @@ async function op(a, type, msg, sess) {
       const dev = trustedDevices().find((d) => d.id === v.deviceId) || { id: v.deviceId, name: v.device };
       if (v.deviceId) banDevice(dev, v.user, v.ip, "session banned by the owner");
       for (const ws of live(v.user)) if (ws._fmSess === v.sess) try { ws.close(4006, "admin session banned"); } catch {}
+      fwdDrop(v.sess);
       event(`Admin session banned: @${v.user}, ${v.device}, ${v.ip || "?"}`);
       return { ok: true };
     }
@@ -1106,7 +1107,8 @@ async function admin(me, msg) {
       const before = Number(msg.before) || Date.now() + 1;
       const rows = q(`SELECT id, sender, recipient, ts, escrow FROM archive
         WHERE (sender = ? OR recipient = ?) AND ts < ? AND kind != 'chunk' ORDER BY ts DESC LIMIT 400`).all(target, target, before);
-      return { messages: rows, keys: senderKeys(rows), done: rows.length < 400 };
+      const kept = withinBytes(rows, ADMIN_PAGE_BYTES);
+      return { messages: kept, keys: senderKeys(kept), done: rows.length < 400 && kept.length === rows.length };
     }
     case "search": {
       // Only who/when can be searched here; words are searched in the browser after decrypting.
@@ -1187,13 +1189,26 @@ async function admin(me, msg) {
     case "recent": {
       const after = Number(msg.after) || Date.now() - 7 * 86400e3;
       const rows = q("SELECT id, sender, recipient, ts, escrow FROM archive WHERE kind = 'msg' AND ts > ? ORDER BY ts DESC LIMIT 3000").all(after);
-      return { messages: rows, keys: senderKeys(rows), watchWords: kvGet("watchWords", []) };
+      const kept = withinBytes(rows, ADMIN_PAGE_BYTES);
+      return { messages: kept, keys: senderKeys(kept), watchWords: kvGet("watchWords", []), partial: kept.length < rows.length };
     }
     case "proxy-log":
       return { log: q("SELECT username, url, ts FROM proxy_log ORDER BY n DESC LIMIT 500").all() };
     default:
       throw new Error("unknown admin action");
   }
+}
+
+// Answers big enough to stall a slow or strict network (or a proxy that cuts
+// long responses) are cut to about this size; the panel asks for the rest.
+const ADMIN_PAGE_BYTES = 6 * 1024 * 1024;
+function withinBytes(rows, budget) {
+  let n = 0;
+  for (let i = 0; i < rows.length; i++) {
+    n += 120 + (rows[i].escrow ? rows[i].escrow.length : 0);
+    if (n > budget && i > 0) return rows.slice(0, i);
+  }
+  return rows;
 }
 
 function senderKeys(rows) {
@@ -1306,6 +1321,107 @@ async function httpOp(name, msg, ip) {
   return r ? [200, r] : [400, { error: "unknown op" }];
 }
 
+// ---------- sealed admin requests (straight, or passed on by a backup relay) ----------
+//
+// Strict networks often block this PC's tunnel address but not the backup
+// relay, so the admin panel can send its requests there and the backup passes
+// them on here unchanged (POST /api/fwd/<name>). The backup is only a pipe:
+//   hello -> a one-time challenge and this PC's half of an ECDH key agreement,
+//            signed with the sync key (the app knows its public half)
+//   open  -> the browser's half, signed by the account's own key over the
+//            challenge and both halves; gives a session id and, sealed, the
+//            nonce an approved browser signs with its device key
+//   call  -> one numbered, AES-GCM sealed admin request; the answer is sealed
+//            for that same number
+// So the relay in the middle can pass requests on or drop them, but can't
+// read them, change them, replay them or make its own.
+
+const FWD_HELLO_MS = 120e3;
+const FWD_IDLE_MS = 8 * 3600e3;
+const FWD_MAX = 300;
+const fwdHellos = new Map();   // challenge -> { name, ts, keys }
+const fwdSessions = new Map(); // fid -> { fid, name, key, seen:Set, floor, last, sess, events }
+
+function fwdSweep() {
+  const now = Date.now();
+  for (const [c, h] of fwdHellos) if (now - h.ts > FWD_HELLO_MS) fwdHellos.delete(c);
+  for (const [fid, s] of fwdSessions) if (now - s.last > FWD_IDLE_MS || (s.sess.sid && s.sess.unlockedUntil && s.sess.unlockedUntil < now && now - s.last > 3600e3)) fwdSessions.delete(fid);
+}
+setInterval(fwdSweep, 60e3).unref();
+
+function fwdTell(name, ev) {
+  for (const s of fwdSessions.values()) {
+    if (s.name !== name) continue;
+    s.events = s.events.filter((x) => Date.now() - x.ts < 120e3).slice(-19);
+    s.events.push({ ts: Date.now(), ev });
+  }
+}
+
+function fwdDrop(sess) {
+  for (const [fid, s] of fwdSessions) if (s.sess === sess) fwdSessions.delete(fid);
+}
+
+async function fwdOp(name, raw, ip, via) {
+  let body;
+  try { body = JSON.parse(raw); } catch { return [400, { error: "bad request", fwd: "bad" }]; }
+  if (!body || typeof body !== "object") return [400, { error: "bad request", fwd: "bad" }];
+  const a = getAccount(name);
+  if (!a) return [404, { error: "No such user", fwd: "user" }];
+  const banned = a.status === "banned" || ipBanned(ip) || (via && ipBanned(via));
+  const now = Date.now();
+
+  if (body.op === "hello") {
+    if (!limiter.take("fwdh:" + name, 0.5, 20)) return [429, { error: "slow down", fwd: "slow" }];
+    fwdSweep();
+    if (fwdHellos.size > 2000) return [429, { error: "slow down", fwd: "slow" }];
+    const keys = await S.fwdKeyPair();
+    const challenge = S.randomHex(16);
+    fwdHellos.set(challenge, { name, ts: now, keys });
+    const pksig = config.syncKey && config.syncKey.privateJwk ? await S.signText(config.syncKey.privateJwk, S.fwdKeyText(challenge, keys.pub)) : null;
+    return [200, { challenge, pk: keys.pub, pksig }];
+  }
+
+  if (body.op === "open") {
+    const h = fwdHellos.get(String(body.challenge || ""));
+    fwdHellos.delete(String(body.challenge || ""));
+    if (banned) return [403, { error: "This account has been banned.", fwd: "banned" }];
+    if (!h || h.name !== name || now - h.ts > FWD_HELLO_MS) return [401, { error: "challenge expired", fwd: "session" }];
+    const c = body.cpub;
+    if (!c || typeof c.x !== "string" || typeof c.y !== "string" || c.x.length > 64 || c.y.length > 64) return [400, { error: "bad request", fwd: "bad" }];
+    if (!(await S.verify(JSON.parse(a.sigPub), body.sig, S.fwdOpenText(body.challenge, c, h.keys.pub)))) return [403, { error: "auth failed", fwd: "auth" }];
+    let key;
+    try { key = await S.fwdDerive(h.keys.privateKey, c, body.challenge); } catch { return [400, { error: "bad request", fwd: "bad" }]; }
+    fwdSweep();
+    while (fwdSessions.size >= FWD_MAX) fwdSessions.delete(fwdSessions.keys().next().value);
+    const fid = S.randomHex(16);
+    const shownIp = via ? `${via} (through the backup relay)` : ip;
+    const sess = { unlockedUntil: 0, trusted: null, nonce: S.randomHex(16), ip: shownIp, kind: via ? "passed on by the backup relay" : "sealed web requests" };
+    fwdSessions.set(fid, { fid, name, key, seen: new Set(), floor: 0, last: now, sess, events: [] });
+    // Last seen only: the address a backup relay reports can't be checked, so it isn't stored as the account's IP.
+    q("UPDATE accounts SET lastSeen = ? WHERE username = ?").run(now, name);
+    return [200, { fid, box: await S.fwdSeal(key, `s2c:${fid}:0`, { nonce: sess.nonce, ...flags(a) }) }];
+  }
+
+  if (body.op === "call") {
+    const s = fwdSessions.get(String(body.fid || ""));
+    if (!s || s.name !== name) return [401, { error: "session expired", fwd: "session" }];
+    const seq = body.seq;
+    if (!Number.isSafeInteger(seq) || seq < 1 || seq <= s.floor || s.seen.has(seq)) return [409, { error: "replayed request", fwd: "replay" }];
+    const msg = await S.fwdUnseal(s.key, `c2s:${s.fid}:${seq}`, body.box);
+    if (!msg || typeof msg !== "object") return [400, { error: "bad request", fwd: "bad" }];
+    s.seen.add(seq);
+    if (s.seen.size > 512) { const old = Math.min(...s.seen); s.seen.delete(old); s.floor = Math.max(s.floor, old); }
+    s.last = now;
+    if (banned) { fwdSessions.delete(s.fid); return [403, { error: "This account has been banned.", fwd: "banned" }]; }
+    // Admin requests only: everything else has its own way through the backup relay.
+    const r = msg.op === "admin" ? (await op(a, "admin", msg, s.sess)) || { error: "unknown op" } : { error: "unknown op" };
+    const events = s.events.filter((x) => now - x.ts < 120e3).map((x) => x.ev);
+    s.events = [];
+    return [200, { box: await S.fwdSeal(s.key, `s2c:${s.fid}:${seq}`, { r, events }) }];
+  }
+  return [400, { error: "unknown op", fwd: "bad" }];
+}
+
 // ---------- HTTP ----------
 
 const MAX_BODY = 2 * S.MAX_ENVELOPE_BYTES + 8192;
@@ -1391,6 +1507,16 @@ const server = http.createServer(async (req, res) => {
     if (m && req.method === "GET") {
       const a = (await ensureAccount(m[1])) || getAccount(resolveName(m[1]));
       return a && a.status !== "banned" ? reply(res, 200, pub(a)) : reply(res, 404, { error: "No such user" });
+    }
+
+    // Sealed admin requests, straight from a browser or passed on by a backup relay.
+    m = url.pathname.match(/^\/api\/fwd\/([a-z0-9_]{3,20})$/);
+    if (m && req.method === "POST") {
+      let raw;
+      try { raw = await readBody(req, 256 * 1024); } catch { return reply(res, 413, { error: "too large", fwd: "bad" }); }
+      const via = String(req.headers["x-fm-client-ip"] || "").slice(0, 64).replace(/[^0-9a-fA-F:.]/g, "");
+      const [status, data] = await fwdOp(m[1], raw, ip, via);
+      return reply(res, status, data);
     }
 
     m = url.pathname.match(/^\/api\/http\/([a-z0-9_]{3,20})$/);

@@ -9,9 +9,14 @@ import { clear } from "./compat.js";
 import * as Device from "./device.js";
 import * as BigFile from "./bigfile.js";
 import * as Relays from "./relays.js";
+import { request } from "./transport.js";
+import { store } from "./store.js";
+import { createAdminLink } from "./admin-link.js";
+import { PRIMARY_KEY } from "./primary-key.js";
 
 const $ = (id) => document.getElementById(id);
-let ctx = null;          // { conn(), me(), toast() }
+let ctx = null;          // { conn(), me(), toast(), adminRequest() }
+let link = null;         // how requests reach the home PC (admin-link.js)
 let tab = "accounts";
 let trustedHere = false;
 let data = null;         // last overview
@@ -30,53 +35,77 @@ function el(tag, props, ...kids) {
   return e;
 }
 
-const OFFLINE = "Can't reach your home PC right now, so the admin panel can't open. It will open by itself as soon as your PC's relay is back online.";
-
-// The app reconnects within ~20 seconds when the home PC relay comes back, so wait for that instead of failing.
-async function ready(ms = 25000) {
-  for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 500))) {
-    const conn = ctx.conn();
-    if (conn && conn.ready && Relays.onPrimary()) return conn;
-  }
-  const conn = ctx.conn();
-  if (conn && conn.ready) return conn;
-  throw Object.assign(new Error(OFFLINE), { offline: true });
-}
-
+// Every request goes through the link: the app's own connection to the home
+// PC if it has one, otherwise sealed requests straight to the home PC or
+// through a backup relay. It re-unlocks this browser after a reconnect by itself.
 async function call(action, extra) {
-  const conn = await ready();
-  const r = await conn.op("admin", Object.assign({ action }, extra));
+  const r = await link.call(action, extra);
   if (r.error) throw Object.assign(new Error(r.error), { needApproval: !!r.needApproval, banned: !!r.banned });
   return r;
 }
 
-// An approved browser opens the panel by itself (it signs this connection's
-// challenge with its device key). Any other browser asks for approval, which
-// the owner gives from one of their own browsers; not approved within 10
+// An approved browser opens the panel by itself (it signs the connection's
+// nonce with its device key). Any other browser asks for approval, which the
+// owner gives from one of their own browsers; not approved within 10
 // minutes, or banned, and this browser can't ask again.
 let isSuperHere = false;
 
+// true: unlocked. false: this browser isn't approved. Throws when the home PC
+// can't be reached, so that shows as a connection problem, not as "not approved".
 async function tryDevice() {
   if (!(await Device.known())) return false;
+  const d = await Device.get();
+  link.trust(d.id, (text) => Device.sign(text));
   try {
-    const conn = ctx.conn();
-    const d = await Device.get();
-    const r = await call("device-unlock", { deviceId: d.id, sig: await Device.sign("fm-admin-device:" + conn.nonce) });
+    const r = await call("whoami");
     isSuperHere = !!r.super;
     trustedHere = true;
     return true;
-  } catch {
-    return false;
+  } catch (e) {
+    if (e.needApproval || e.banned) { link.trust(null); trustedHere = false; return false; }
+    throw e;
   }
 }
 
-let waitTimer = null;
+// One timer for everything that repeats while the panel is open (retrying,
+// waiting for approval, checking for new requests), so nothing keeps running
+// after the panel closes or moves on.
+let loopTimer = null;
+let loopGen = 0;
+function stopLoop() { clearTimeout(loopTimer); loopTimer = null; loopGen++; }
+function loop(ms, fn) {
+  stopLoop();
+  const gen = loopGen;
+  const tick = async () => {
+    if (gen !== loopGen || $("admin").hidden) return;
+    let again = true;
+    try { again = (await fn()) !== false; } catch {}
+    if (again && gen === loopGen && !$("admin").hidden) loopTimer = setTimeout(tick, ms);
+  };
+  loopTimer = setTimeout(tick, ms);
+}
+
+// A clear failure: what went wrong, which ways were tried, and a Retry button.
+function failBox(body, e, retry, auto) {
+  clear(body);
+  const box = el("div", { class: "admin-code", role: "alert" },
+    el("h3", {}, e.offline ? "Can't reach your home server" : "Something went wrong"),
+    el("p", { class: "error" }, e.message || "Unknown error."),
+    e.diag ? el("p", { class: "hint" }, "Tried: " + e.diag) : null,
+    el("button", { class: "primary", onclick: () => retry() }, "Retry"));
+  body.appendChild(box);
+  if (auto) {
+    const note = el("p", { class: "hint" }, "Trying again by itself every 15 seconds while this is open.");
+    box.appendChild(note);
+    loop(15000, async () => { retry(); return false; });
+  }
+}
 
 // Admin panel on a browser that isn't approved yet: nothing is sent until you
 // press "Ask for approval".
 function askApproval(body, then) {
+  stopLoop();
   clear(body);
-  clearInterval(waitTimer);
   const btn = el("button", { class: "primary" }, "🔐 Ask for approval");
   btn.onclick = () => { btn.disabled = true; requestApproval(body, then); };
   body.appendChild(el("div", { class: "admin-code" },
@@ -87,60 +116,83 @@ function askApproval(body, then) {
 }
 
 async function requestApproval(body, then) {
+  stopLoop();
   clear(body);
-  clearInterval(waitTimer);
+  body.appendChild(el("p", { class: "hint" }, "Asking…"));
   let info;
   try {
     info = await call("request", { device: await Device.publicInfo() });
   } catch (e) {
-    body.appendChild(el("div", { class: "admin-code" }, el("h3", {}, e.banned ? "🚫 This browser is banned" : "Can't open the admin panel"), el("p", { class: "hint" }, e.message)));
-    return;
+    if (e.banned) {
+      clear(body);
+      body.appendChild(el("div", { class: "admin-code" }, el("h3", {}, "🚫 This browser is banned"), el("p", { class: "hint" }, e.message)));
+      return;
+    }
+    return failBox(body, e, () => requestApproval(body, then));
   }
   if (info.needSetup) return askSetup(body, then);
   const status = el("p", { class: "hint" }, "");
+  clear(body);
   body.appendChild(el("div", { class: "admin-code" },
     el("h3", {}, "⏳ Waiting for approval"),
     el("p", { class: "hint" }, "Open the admin panel on one of the owner's approved browsers. A request for this browser is waiting there (also in the Security tab): tap Approve."),
     el("p", { class: "hint" }, "If it isn't approved within 10 minutes, this browser is banned from the admin panel."),
     status));
-  const poll = async () => {
+  // One check at a time, every 3 seconds, only while the panel is open.
+  loop(3000, async () => {
+    let r;
     try {
-      const r = await call("request-status", { rid: info.rid });
-      if (r.status === "approved") {
-        clearInterval(waitTimer);
-        if (await tryDevice()) return then();
-      } else if (r.status === "banned" || r.status === "gone") {
-        clearInterval(waitTimer);
-        clear(body);
-        body.appendChild(el("div", { class: "admin-code" }, el("h3", {}, "🚫 Not approved"), el("p", { class: "hint" }, "This browser is now banned from the admin panel.")));
-      } else {
-        status.textContent = `Time left: ${Math.floor(r.left / 60000)}:${String(Math.floor((r.left % 60000) / 1000)).padStart(2, "0")}`;
+      r = await call("request-status", { rid: info.rid });
+    } catch (e) {
+      status.textContent = "Can't check right now (" + (e.message || "connection problem") + "). Still trying…";
+      return true;
+    }
+    if (r.status === "approved") {
+      try {
+        if (await tryDevice()) { then(); return false; }
+      } catch (e) {
+        status.textContent = "Approved. Opening… (" + e.message + ")";
+        return true;
       }
-    } catch {}
-  };
-  poll();
-  waitTimer = setInterval(() => { if ($("admin").hidden) return clearInterval(waitTimer); poll(); }, 3000);
+      status.textContent = "Approved, but this browser couldn't sign in with its key. Retrying…";
+      return true;
+    }
+    if (r.status === "banned" || r.status === "gone") {
+      clear(body);
+      body.appendChild(el("div", { class: "admin-code" }, el("h3", {}, "🚫 Not approved"), el("p", { class: "hint" }, "This browser is now banned from the admin panel.")));
+      return false;
+    }
+    status.textContent = `Time left: ${Math.floor(r.left / 60000)}:${String(Math.floor((r.left % 60000) / 1000)).padStart(2, "0")}`;
+    return true;
+  });
 }
 
 // The very first browser: the setup code written on the home PC.
 function askSetup(body, then) {
+  stopLoop();
   clear(body);
   const input = el("input", { autocomplete: "one-time-code", maxlength: "10", placeholder: "ABCD2345", class: "admin-filter code-input", autocapitalize: "characters", spellcheck: "false" });
   const err = el("p", { class: "error", role: "alert" });
+  const go = el("button", { type: "submit", class: "primary" }, "Set up");
   const form = el("form", { class: "admin-code" },
     el("h3", {}, "Set up the admin panel"),
     el("p", { class: "hint" }, "Type the setup code from E:\\FreeMessenger\\data\\device-setup-code.txt on the home PC. This browser becomes your first approved admin browser."),
-    input, err, el("button", { type: "submit", class: "primary" }, "Set up"));
+    input, err, go);
   form.onsubmit = async (e) => {
     e.preventDefault();
     err.textContent = "";
+    go.disabled = true;
     try {
-      const r = await call("unlock", { code: input.value.trim(), device: await Device.publicInfo() });
+      const d = await Device.publicInfo();
+      const r = await call("unlock", { code: input.value.trim(), device: d });
+      link.trust(d.id, (text) => Device.sign(text));
       isSuperHere = !!r.super;
       trustedHere = true;
       then();
     } catch (x) {
-      err.textContent = x.message;
+      err.textContent = x.message + (x.diag ? " (" + x.diag + ")" : "");
+    } finally {
+      go.disabled = false;
     }
   };
   body.appendChild(form);
@@ -161,6 +213,18 @@ export async function decide(rid, approve) {
 
 export function init(c) {
   ctx = c;
+  link = createAdminLink({
+    conn: () => ctx.conn(),
+    isPrimaryConn: (conn) => !Relays.isBackup(conn.relay),
+    primaryUrl: () => store.get("primary", null),
+    backups: () => [...new Set([Relays.BACKUP, ...Relays.backups()].filter(Boolean))],
+    username: () => ctx.me().username,
+    signAccount: (text) => E2E.signChallenge(ctx.me(), text),
+    request,
+    pinnedKey: PRIMARY_KEY,
+    // Approval requests that arrive with sealed answers, for an owner whose browser is on a backup relay.
+    onEvent: (ev) => { if (ev && ev.type === "admin-request" && ctx.adminRequest) ctx.adminRequest(ev); },
+  });
   $("admin-close").onclick = close;
   $("admin-refresh").onclick = () => show(tab, true);
   document.querySelectorAll("#admin .tabs button").forEach((b) => (b.onclick = () => show(b.dataset.tab)));
@@ -175,29 +239,45 @@ export function open() {
 function close() {
   $("admin").hidden = true;
   document.body.classList.remove("panel-open");
+  stopLoop();
 }
 
+// Which way the panel is talking to the home PC, under each tab.
+function pathNote() {
+  if (!link || !link.path) return null;
+  return el("p", { class: "hint admin-path" }, link.path === "direct connection"
+    ? "Connected straight to your home server."
+    : `Connected through the ${link.path} (sealed: only your home server can read the requests).`);
+}
+
+let showSeq = 0;
 async function show(name, reload) {
   tab = name;
+  const seq = ++showSeq;
+  stopLoop();
   document.querySelectorAll("#admin .tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === name));
   const body = $("admin-body");
   if (reload || !data) {
     clear(body);
-    body.appendChild(el("p", { class: "hint" }, "Connecting to your PC…"));
+    body.appendChild(el("p", { class: "hint" }, "Connecting to your home server…"));
     try {
+      // An approved browser unlocks each connection with its device key before
+      // the first request (and again by itself after a reconnect).
+      if (!link.trusted && (await Device.known())) { const d = await Device.get(); link.trust(d.id, (text) => Device.sign(text)); }
       data = await call("overview");
       if (!trustedHere) { const w = await call("whoami"); isSuperHere = !!w.super; trustedHere = true; }
       document.querySelectorAll("#admin .tabs [data-owner]").forEach((b) => (b.hidden = !isSuperHere));
     } catch (e) {
-      if (e.needApproval && (await tryDevice())) return show(name, true);
-      if (e.needApproval) return askApproval(body, () => show(name, true));
-      clear(body);
-      const offline = e.offline || /home server/i.test(e.message);
-      body.appendChild(el("p", { class: "error" }, offline ? OFFLINE : e.message));
-      if (offline) setTimeout(() => { if (!$("admin").hidden && tab === name) show(name, true); }, 5000);
-      return;
+      if (seq !== showSeq) return;
+      // Not approved (the link already tried this browser's device key, if it has one).
+      if (e.needApproval) {
+        trustedHere = false;
+        return askApproval(body, () => show(name, true));
+      }
+      return failBox(body, e, () => show(name, true), e.offline);
     }
   }
+  if (seq !== showSeq) return;
   clear(body);
   if (name === "accounts") renderAccounts(body);
   else if (name === "messages") renderMessages(body);
@@ -208,6 +288,18 @@ async function show(name, reload) {
   else if (name === "settings") renderSettings(body);
   else if (name === "pc") renderPc(body);
   else renderActivity(body);
+  const note = pathNote();
+  if (note) body.appendChild(note);
+  // Through a backup relay the owner gets no live notices, so check for approval requests now and then.
+  if (link.sealed && isSuperHere) loop(20000, async () => { await link.call("whoami").catch(() => {}); return true; });
+}
+
+// A failed request inside a tab: the reason, which ways were tried, and Retry.
+function problem(e, retry) {
+  return el("div", { class: "admin-problem", role: "alert" },
+    el("p", { class: "error" }, e.message || "Unknown error."),
+    e.diag ? el("p", { class: "hint" }, "Tried: " + e.diag) : null,
+    el("button", { class: "ghost small", onclick: () => (retry ? retry() : show(tab, true)) }, "Retry"));
 }
 
 // ---------- accounts ----------
@@ -369,7 +461,7 @@ async function load(wrap, more) {
     drawConvos(wrap);
   } catch (e) {
     clear(wrap);
-    wrap.appendChild(el("p", { class: "error" }, e.message));
+    wrap.appendChild(problem(e, () => load(wrap, more)));
   }
 }
 
@@ -507,7 +599,7 @@ async function renderViewer(body) {
     for (const l of r.log) box.appendChild(el("div", { class: "admin-msg" }, el("small", {}, `@${l.username} · ${when(l.ts)}`), el("div", { class: "wrap" }, l.url)));
   } catch (e) {
     clear(box);
-    box.appendChild(el("p", { class: "error" }, e.message));
+    box.appendChild(problem(e));
   }
 }
 
@@ -551,7 +643,7 @@ async function renderPc(body) {
   const box = el("div", {}, el("p", { class: "hint" }, "Checking your PC…"));
   body.appendChild(box);
   let r;
-  try { r = await call("pc"); } catch (e) { clear(box); return box.appendChild(el("p", { class: "error" }, e.message)); }
+  try { r = await call("pc"); } catch (e) { clear(box); return box.appendChild(problem(e)); }
   clear(box);
   const ok = (good, text) => el("p", { class: "hint" }, (good ? "✅ " : "⚠️ ") + text);
   box.append(
@@ -593,7 +685,7 @@ const stat = (label, value) => el("div", { class: "stat" }, el("strong", {}, Str
 
 async function renderSecurity(body) {
   let r;
-  try { r = await call("security"); } catch (e) { return body.appendChild(el("p", { class: "error" }, e.message)); }
+  try { r = await call("security"); } catch (e) { return body.appendChild(problem(e)); }
   const btn = (label, fn, cls) => el("button", { class: "ghost small " + (cls || ""), onclick: fn }, label);
   const act2 = async (action, extra, done) => {
     try { await call(action, extra); ctx.toast(done); } catch (e) { ctx.toast(e.message); }
@@ -686,7 +778,7 @@ async function renderReports(body) {
     }
   } catch (e) {
     clear(box);
-    box.appendChild(el("p", { class: "error" }, e.message));
+    box.appendChild(problem(e));
   }
 }
 
@@ -725,9 +817,10 @@ async function renderAlerts(body) {
         el("button", { class: "link", onclick: () => { msgState.user = row.sender; msgState.rows = []; show("messages"); } }, "Open their messages")));
     }
     if (!hits) box.appendChild(el("p", { class: "hint" }, `No matches for: ${words.join(", ")}.`));
+    if (r.partial) box.appendChild(el("p", { class: "hint" }, "Only the newest messages were checked: the full 7 days was too much to send at once."));
   } catch (e) {
     clear(box);
-    box.appendChild(el("p", { class: "error" }, e.message));
+    box.appendChild(problem(e));
   }
 }
 
@@ -737,7 +830,7 @@ const SITE = "https://a-hackers-guide.github.io/FreeMessenger/";
 
 async function renderSettings(body) {
   let cfg;
-  try { cfg = await call("settings"); } catch (e) { return body.appendChild(el("p", { class: "error" }, e.message)); }
+  try { cfg = await call("settings"); } catch (e) { return body.appendChild(problem(e)); }
 
   const mode = el("select", {},
     el("option", { value: "open" }, "Anyone can sign up"),

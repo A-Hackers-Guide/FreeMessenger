@@ -124,8 +124,8 @@ export function createConnection({ relay, username, sign, store, onMessage, onSt
   let httpRetry = 0;
   const url = relay + "/api/http/" + username;
 
-  async function call(op, data) {
-    const r = await request(url, Object.assign({ op, token }, data));
+  async function call(op, data, timeout) {
+    const r = await request(url, Object.assign({ op, token }, data), timeout);
     if (r.status === 401 && op !== "auth") {
       // Signed out on the relay: sign in again on the next poll, and report
       // offline until then so the app resends anything that failed meanwhile.
@@ -215,18 +215,26 @@ export function createConnection({ relay, username, sign, store, onMessage, onSt
     }
   }
 
-  // Any request to the relay, over whichever connection is up.
-  function op(type, data) {
+  // Any request to the relay, over whichever connection is up. opts.timeout
+  // gives slow requests (big admin answers) longer than the usual 15-20 s.
+  function op(type, data, opts) {
+    const timeout = (opts && opts.timeout) || 0;
     if (!ready) return Promise.resolve({ error: "offline" });
     if (mode === "http") {
       if (type === "send") boost(20000);
-      return call(type, data).catch((e) => ({ error: e.message }));
+      return call(type, data, timeout || 20000).catch((e) => ({ error: e.message }));
     }
+    if (!ws || ws.readyState !== 1) return Promise.resolve({ error: "offline" });
     return new Promise((resolve) => {
       const ref = ++refSeq;
       pending.set(ref, resolve);
-      ws.send(JSON.stringify(Object.assign({ type, ref }, data)));
-      setTimeout(() => { if (pending.delete(ref)) resolve({ error: "timeout" }); }, 15000);
+      try {
+        ws.send(JSON.stringify(Object.assign({ type, ref }, data)));
+      } catch {
+        pending.delete(ref);
+        return resolve({ error: "offline" });
+      }
+      setTimeout(() => { if (pending.delete(ref)) resolve({ error: "timeout" }); }, timeout || 15000);
     });
   }
 

@@ -86,6 +86,20 @@ Encrypted Relay
 └─ Audit logged
 ```
 
+### Admin panel on strict networks
+
+Strict networks often block the home server's tunnel address (`*.trycloudflare.com`) but not the backup relay. The admin panel (`client/admin-link.js`) tries, in order:
+
+1. the app's own connection to the home server (WebSocket, or HTTPS polling where WebSockets break)
+2. sealed requests straight to the home server over plain HTTPS (`POST /api/fwd/<name>`)
+3. the same sealed requests through the backup relay, then any relay added in Settings, which pass them on to the home server unchanged
+
+The first few ways are opened at the same time, so an address that never answers costs nothing when another way is ready. Nothing in the admin panel needs a WebSocket.
+
+**Sealed requests.** The home server sends a one-time challenge and its half of an ECDH (P-256) key agreement, signed with its sync key (the app knows the public half: `client/primary-key.js`, the same as `PRIMARY_KEY` in `relay/wrangler.toml`). The browser answers with its own half, signed by the account's key over the challenge and both halves. Every request and answer is then AES-256-GCM sealed and numbered (a number works once). The device unlock signs a nonce the home server sends inside the sealed channel. So a relay in the middle can pass requests on or drop them, but can't read, change, replay or make them, and can't pass itself off as the home server.
+
+After a reconnect the home server sees a new connection, so an approved browser unlocks it again with its device key by itself. Requests that might already have happened (an announcement, an invite) are never sent twice. Every failure says what went wrong, which ways were tried and how long each took, with a Retry button.
+
 ## Rate Limiting & DDoS Protection
 
 ```

@@ -82,6 +82,13 @@ export default {
       return userStub(env, m[1]).fetch("https://do/http", { method: "POST", body, headers: { "X-IP": ipOf(request) } }).then(withCors);
     }
 
+    // POST /api/fwd/:name — sealed admin requests, passed on to the home PC as
+    // they are. Strict networks often block the home PC's tunnel address but
+    // not this relay. The request and answer are sealed between the browser
+    // and the home PC (see fwdOp in server/server.js), so this only pipes them.
+    m = url.pathname.match(/^\/api\/fwd\/([a-z0-9_]{3,20})$/);
+    if (m && request.method === "POST") return forward(request, env, m[1]);
+
     if (url.pathname === "/api/signup") {
       const cfg = await (await registry(env).fetch("https://do/config")).json();
       return json({ mode: cfg.signupMode || "open" });
@@ -116,6 +123,39 @@ export default {
     return json({ error: "not found" }, 404);
   },
 };
+
+const FWD_MAX_BODY = 256 * 1024;
+const FWD_TIMEOUT_MS = 55e3;
+
+async function forward(request, env, name) {
+  const body = await request.text();
+  if (body.length > FWD_MAX_BODY) return json({ error: "too large", fwd: "bad" }, 413);
+  const p = await (await registry(env).fetch("https://do/primary")).json();
+  if (!p.url) return json({ error: "The home server is off right now.", fwd: "no-primary" }, 503);
+  let r;
+  try {
+    r = await fetch(`${p.url}/api/fwd/${name}`, {
+      method: "POST",
+      body,
+      headers: { "Content-Type": "text/plain;charset=UTF-8", "X-FM-Client-IP": ipOf(request) },
+      signal: AbortSignal.timeout(FWD_TIMEOUT_MS),
+    });
+  } catch {
+    return json({ error: "The backup relay can't reach the home server right now.", fwd: "unreachable" }, 502);
+  }
+  // Only answers the home server's own forwarding code gives are passed back;
+  // anything else (a tunnel error page, an old home server) becomes a clear error.
+  const type = r.headers.get("Content-Type") || "";
+  if (!/json/i.test(type) || r.status >= 500 || (r.status === 404 && !(await peekFwd(r.clone())))) {
+    return json({ error: r.status === 404 ? "The home server doesn't take passed-on requests yet." : "The backup relay can't reach the home server right now.", fwd: r.status === 404 ? "old-primary" : "unreachable" }, 502);
+  }
+  // Streamed through as is: big answers (message archives) never sit in memory here.
+  return new Response(r.body, { status: r.status, headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...CORS } });
+}
+
+async function peekFwd(res) {
+  try { return !!(await res.json()).fwd; } catch { return false; }
+}
 
 function withCors(res) {
   const out = new Response(res.body, res);

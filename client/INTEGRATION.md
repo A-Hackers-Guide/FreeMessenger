@@ -1,0 +1,156 @@
+# FreeMessenger and the Free apps (FreeCore)
+
+The Free apps (FreeMaps, FreeMusic, FreeVideo, FreeNotes, FreeGames, ...) live at
+`/FreeCore/<App>/` on the **same origin** as FreeMessenger (`/FreeMessenger/`).
+This file is the messenger side of the integration protocol. The FreeCore side
+(code, tests and the full rules) is `FreeCore/core/messenger.js` and the
+"Messenger integration" section of `FreeCore/core/README.md`.
+
+## Ground rules
+
+- Same origin means FreeCore pages *could* read our `fm.*` localStorage keys and
+  our IndexedDB. They don't, and FreeCore's tests check it; but our side must still
+  never put keys, message text or usernames anywhere FreeCore is meant to read.
+  The only shared surfaces are the ones below.
+- FreeCore never sends a message. Everything that arrives from FreeCore (a share
+  URL, a picked card, a bridge chat token) ends in the composer or a picker, and
+  **the user taps Send**.
+- Every card is validated on arrival, on both sides, every time: from the URL, from
+  a pick, and in every received message (a peer can craft any payload).
+
+## 1. Rich share cards
+
+FreeCore opens:
+
+```
+/FreeMessenger/?share=<plain text>&card=<base64url(UTF-8 JSON)>[&to=<chat token>]
+```
+
+Card (`v: 1`): `{ v, app, kind, title, subtitle?, route, data? }`.
+
+Validation (copy `validateCard` from `FreeCore/core/messenger.js`, or import it at
+runtime from `/FreeCore/core/messenger.js`; same rules either way):
+
+- `app`: a Free app id (`hub music maps video weather books notes photos games math tools`), never `messenger`.
+- `kind`: `/^[a-z][a-z0-9-]{0,23}$/`.
+- `title` (required, ≤ 120) / `subtitle` (≤ 160): text only; newlines, control,
+  invisible and bidi-override characters removed.
+- `route`: `#/` + `[A-Za-z0-9-._~!$&'()*+,;=:@%/?]*`, ≤ 512, not `#//`, valid
+  %-escapes, no control characters, backslashes, script/data/blob/file schemes or
+  `://` after decoding.
+- `data`: flat, ≤ 16 keys `/^[A-Za-z][A-Za-z0-9_]{0,23}$/` not on
+  `Object.prototype`; values string ≤ 200 / finite number / boolean / null.
+- Raw ≤ 4 KB before parsing, clean JSON ≤ 2 KB. Build a fresh object; never keep
+  the incoming one.
+
+Behaviour:
+
+- Old builds read only `share`: the composer gets `"Title · Subtitle\nOpen in FreeX: https://…"`. Nothing breaks.
+- New builds: if `card` validates, **ignore `share`** and use
+  `cardToText(card)` as the message text (so the text can't contradict the card).
+  Send `{ kind: "text", text, fc: card }`. The field is `fc` because `card`
+  already means a contact card. Old receivers drop `fc` (`cleanExtras` is a
+  whitelist) and show the text.
+- Rendering: a bubble with the app's icon and colour (from a hard-coded copy of the
+  app registry, never from the card), title, subtitle and an **Open in FreeX**
+  button whose URL is `<registry path for app> + route`, built here. Never use a
+  URL from the card or the text. All text goes in with `textContent`.
+- No server link preview for a message with `fc` (the card is the preview; it also
+  avoids the home server fetching a FreeCore page).
+- `to=<token>`: preselect that chat in the "Send to…" picker (still shown, still
+  confirmed). An unknown or expired token is ignored.
+
+## 2. Invites
+
+| Invite | Messenger work |
+|---|---|
+| FreeGames challenge / pass-and-play | none: a card; optional: show `data.score` as "Beat 4,200" |
+| FreeMaps place / meet here | none: a card |
+| FreeMusic station, song, playlist | none: a card |
+| FreeArithmetic practice challenge | none: a card |
+| FreeNotes calendar event | card `kind: "event"` with `data: { start, end, allDay, where, tz }`; render date and time; button **Add to my calendar** opens the card's route (FreeNotes shows the event and saves only after the user confirms there) |
+| FreeVideo watch together (synced start link) | none: a card |
+| FreeVideo watch together, live over the chat | phase 3: ephemeral `fc-sync` (below) |
+| FreeMusic listen along (synced) | phase 3: same channel as watch together |
+| FreeMaps live location | phase 3: our own location sharing, or ephemeral `fc-loc` updates; opt-in, per chat, time-limited |
+
+### Ephemeral sync (phase 3)
+
+Same transport as the VR Loft's `{ kind: "loft" }` messages: ephemeral
+(`sendPayload(to, payload, true)`), never stored, to the active chat only.
+
+- Payload: `{ kind: "fc-sync", app: "video" | "music", sid, m }` where `m` is one
+  FreeVideo `peerMessage` (`hello/open/state/ping/pong`); re-check it with the same
+  rules on arrival (FreeVideo/safe.js), drop anything else.
+- Relay between the chat and the app tab over `BroadcastChannel("fc-sync")`, only
+  while the user has started (or accepted) that session in this chat and the app tab
+  has announced the same `sid`. Rate-limit (≤ 30 messages/s), stop on chat close,
+  tab close or 30 s of silence.
+
+## 3. Presence bridge (what FreeCore may see)
+
+Publish **only** this, to `localStorage["fc-messenger-bridge"]` and
+`new BroadcastChannel("fc-messenger-bridge").postMessage({ type: "status", status })`:
+
+```js
+{ v: 1, at: Date.now(), signedIn: true, unread: <total unread, integer>,
+  chats: [{ t: "<token>", name: "<display name>", avatar: "data:image/…;base64,…" }] } // optional, ≤ 8
+```
+
+- When: on sign-in/out, when the total unread count changes, and when the recent
+  chat list changes (debounced, e.g. 1 s).
+- `unread`: the same total as the app badge (muted chats follow the badge rule).
+- `chats` only when the user turned on **Settings → Free apps → Show recent chats in
+  the Free apps** (default **off**). `t` is a random per-device token (12+ chars of
+  `[A-Za-z0-9_-]`) mapped to the chat id in our own memory/storage; not the
+  username, regenerated on sign-out. `name` is the nickname or display name (≤ 40).
+  `avatar`: only a small `data:image/(png|jpeg|webp);base64` (≤ 24 KB), else
+  leave it out (FreeCore shows an initial).
+- Never publish: usernames, keys, message text or previews, per-chat counts,
+  contacts, group members, call state, anything from `fm.*`.
+- **Settings → Free apps → Let the Free apps see that I'm signed in and how many
+  unread messages I have** (default on). Turning it off removes the key and posts
+  `{ type: "status", status: { v: 1, off: true } }`; the "recent chats" option
+  depends on it.
+- FreeCore treats the bridge as hostile anyway (clamps, text only, safe avatars).
+
+Links FreeCore makes from it: `/FreeMessenger/?action=new` (exists),
+`/FreeMessenger/?to=<token>` (new: open that chat, or ignore an unknown token).
+
+## 4. Apps drawer (pick mode)
+
+1. In a chat, **Apps** lists the Free apps (registry copy). Tapping one opens
+   `<app path>?pick=1&return=messenger&pid=<id>#/` with `window.open`, where `id`
+   is 16–64 random `[A-Za-z0-9_-]` (`crypto.getRandomValues`). Remember
+   `{ id, chat, opened: Date.now(), win }`.
+2. Listen on `BroadcastChannel("fc-pick")` and `window` `message` events. Accept only:
+   - `message` events with `event.origin === location.origin` and
+     `event.source === win`;
+   - `{ type: "fc-pick", v: 1, id, card }` with the pending `id` (single use) within
+     10 minutes; `card` must pass `validateCard`;
+   - `{ type: "fc-pick-cancel", v: 1, id }` ends it quietly.
+   Everything else is ignored. The window closing without a result (poll
+   `win.closed`) or the timeout ends it.
+3. Put the card in the composer of the chat that opened the drawer as a preview
+   (title, app, remove button). **The user taps Send.** Never send on arrival.
+
+`requestPick()` in `FreeCore/core/messenger.js` is a working reference for this side.
+
+## Phase 3 work list (messenger)
+
+1. Read `&card=` in `sharedTextFrom` / `takeShare` / `rememberShare` (keep it across
+   sign-in like `share`); validate; if valid use `cardToText(card)` as the text and
+   carry the card into `putInComposer` (draft attachment, removable).
+2. Outgoing: add `fc` to the payload in `deliver()` (and forwarding); skip the
+   server link preview when `fc` is set.
+3. Incoming: `cleanExtras` → `if (validCard(p.fc)) out.fc = validCard(p.fc)`; render
+   the card bubble (registry icon/colour, title, subtitle, Open in FreeX) in the chat,
+   the chat list preview (`"🗺 Big Ben"`), search and notifications (title only).
+4. `?to=<token>` support (preselect in "Send to…", or open the chat for a bare link).
+5. The presence bridge publisher + the two settings + clearing on sign-out.
+6. The Apps drawer + pick listener (section 4).
+7. Event cards: date/time line, **Add to my calendar** button.
+8. Ephemeral `fc-sync` relay for watch together / listen along; optional `fc-loc`.
+9. Tests: the FreeCore card vectors (`FreeCore/tools/test-messenger-bridge.test.mjs`
+   has hostile routes and payloads to reuse), receiving a hostile `fc`, the bridge
+   never containing a username or message text, pick id/origin/timeout checks.
