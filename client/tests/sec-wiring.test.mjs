@@ -79,6 +79,17 @@ test("VR windows from others: their own ids, real positions, a few dozen at most
   assert.ok(VR.peerWindow(w, "bob", { id: "bob:3", p: [0, 1, 2] })); // moving an existing one is fine
 });
 
+test("WebXR is asked at start-up only in a headset's browser or after VR was found (keeps the back/forward cache)", async () => {
+  const VR = await import("../vr.js");
+  assert.equal(VR.shouldProbeAtStart({ hasXR: true, uaMatch: false }, false), false); // an ordinary desktop Chrome / Edge
+  assert.equal(VR.shouldProbeAtStart({ hasXR: true, uaMatch: true }, false), true);   // a headset's browser
+  assert.equal(VR.shouldProbeAtStart({ hasXR: true, uaMatch: false }, true), true);   // VR found here before (VR panel)
+  assert.equal(VR.shouldProbeAtStart({ hasXR: false, uaMatch: true }, true), false);  // nothing to ask
+  assert.equal(VR.shouldProbeAtStart({ hasXR: true, uaMatch: false }, "yes"), false);
+  const auto = src("vr.js").slice(src("vr.js").indexOf("export async function autoEnhance"));
+  assert.ok(auto.slice(0, 300).includes("if (shouldProbeAtStart()) { try { info = await probe();"));
+});
+
 test("incoming messages go through the checks", () => {
   const recv = fn("receiveMessage");
   assert.match(recv, /Logic\.cleanId\(p\.mid\)/);

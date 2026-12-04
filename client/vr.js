@@ -78,7 +78,16 @@ export async function probe() {
   }
   info.inVR = info.uaMatch || info.immersive || info.passthrough;
   if (info.inVR && !info.kind) info.kind = "generic";
+  if ((info.immersive || info.passthrough) && !store.get("vr.xrSeen", false)) store.set("vr.xrSeen", true);
   return info;
+}
+
+// At start-up, ask WebXR only where it can matter: a headset's browser, or a
+// browser where an earlier check (the VR panel) found one. Calling
+// navigator.xr.isSessionSupported keeps a Chromium page out of the back/forward
+// cache for good, so on an ordinary desktop the user agent alone decides.
+export function shouldProbeAtStart(info = detect(), seen = store.get("vr.xrSeen", false)) {
+  return !!(info && info.hasXR && (info.uaMatch || seen === true));
 }
 
 // ---------- per-headset features ----------
@@ -128,7 +137,8 @@ async function callLoft(targetPeer) {
 
 export async function autoEnhance() {
   let info;
-  try { info = await probe(); } catch { return; }
+  if (shouldProbeAtStart()) { try { info = await probe(); } catch { return; } }
+  else { info = detect(); info.inVR = info.uaMatch; if (info.inVR && !info.kind) info.kind = "generic"; }
   const root = document.documentElement;
   if (info.inVR) {
     root.classList.add("in-vr");
