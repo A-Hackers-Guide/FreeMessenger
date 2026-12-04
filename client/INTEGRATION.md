@@ -72,7 +72,7 @@ Behaviour:
 | FreeVideo watch together (synced start link) | none: a card |
 | FreeVideo watch together, live over the chat | phase 3: ephemeral `fc-sync` (below) |
 | FreeMusic listen along (synced) | phase 3: same channel as watch together |
-| FreeMaps live location | phase 3: our own location sharing, or ephemeral `fc-loc` updates; opt-in, per chat, time-limited |
+| FreeMaps live location | ephemeral `fc-sync` with `app: "maps"` and a `loc` message type: "Live location over fc-sync" below (opt-in, per chat, time-limited) |
 
 ### Ephemeral sync: watch together / listen along (phase 3, `fc-sync`)
 
@@ -172,6 +172,79 @@ contexts, a 0–500 ms "chat" delay) behaved like steps 3–6 and kept host and 
 within 0.5 s; FreeCore's `tools/test-sync.test.mjs` has the same relay in Node
 (`fakeMessenger`) as a reference.
 
+### Live location over fc-sync (FreeMaps, `app: "maps"`)
+
+The FreeCore half is built (2026-12-04): `startLocShare` / `joinLocShare` /
+`validateLoc` / `validateRelayed` in `FreeCore/core/messenger.js`, used by
+FreeMaps (`liveloc.js`); the rules are in `FreeCore/core/README.md`, "Messenger
+integration", section 6. It deliberately reuses the `fc-sync` relay above: same
+channel, same `hello` / `join` / `leave`, same `relay` answers and statuses, same
+`{ kind: "fc-sync", app, sid, m }` payload. FreeCore's `validateSync`,
+`SYNC_APPS` and `SYNC_TYPES` did not change (the parity test in
+`tests/fcsync.test.mjs` still passes), so watch together / listen along are
+untouched. **Until the messenger makes the changes below, it ignores every
+`app: "maps"` message** (its `validateSync` refuses them) and FreeMaps shows
+"Open FreeMessenger to share your live location": nothing leaks, it just doesn't
+work yet.
+
+**Exactly what `fcsync.js` (and its wiring in `app.js`) must change:**
+
+1. **A second validator.** Copy `validateLoc` from `FreeCore/core/messenger.js`
+   (or import it): `v` 1; `app` exactly `"maps"`; `type` one of `hello`, `join`,
+   `loc`, `leave`; common keys as for sync (`sid`, `from`, `seq`, `at` within
+   10 min, `host` boolean); `hello` may add `until`; `loc` requires `host: true`,
+   `lat` finite −90…90, `lon` finite −180…180, `acc` finite 0…5000 and `until`;
+   `until` is a safe integer with `at < until ≤ at + 8 h + 60 s`; ≤ 512 characters
+   of JSON, refused before parsing; any other key refuses the message; the result
+   is a fresh object with `lat` / `lon` rounded to 5 decimals and `acc` =
+   `max(5, ceil(acc))`. Then, everywhere the relay validates a message from the
+   app tab or the chat (`fromApp`, `fromChat`, the `leave` built in `end`), use
+   `validateRelayed(x, opts) = validateSync(x, opts) || validateLoc(x, opts)`.
+   Keep `validateSync`, `SYNC_APPS`, `SYNC_TYPES` as they are.
+2. **The app list the relay itself accepts** becomes `RELAY_APPS = ["video",
+   "music", "maps"]` in `cleanSyncPayload` (payload `app`), `validateRelay` (our
+   own answers and other messenger tabs'), and `restore()` (stored bindings).
+3. **Live card.** `liveCard(card)` also accepts a valid card with `app: "maps"`,
+   `kind: "location"`, `data.sync` matching `/^[A-Za-z0-9_-]{16,32}$/` and
+   `data.until` a number with `now < until ≤ now + 8 h + 10 min`; it returns
+   `{ sid, app: "maps", card, until }`. FreeMaps' card: title "Live location",
+   route `#/live?sync=<sid>&until=<ms>`, `data: { sync, live: true, until }`. It
+   contains no position.
+4. **Bindings carry `until`** for maps (from the card): `tick()` ends a maps
+   binding at `until` (as well as the existing 12 h / silence rules), and
+   `restore()` drops one whose `until` has passed. Store `until` with the
+   binding in `sessionStorage` like `since`.
+5. **Labels and the confirm.** `joinLabel("maps")` = **"See live location"**;
+   `barLabel("maps")` = **"Sharing live location"** (host) / **"Seeing live
+   location"** (guest). Join asks first: *"See ‹chat name›'s live location?
+   While this chat is open, FreeMessenger passes their position from their
+   FreeMaps to yours until ‹until, local time›. Your own location isn't
+   shared."* [Cancel] [Join], then opens `<registry path for maps> + route` as for
+   the other live cards (FreeMaps asks once more before it shows anything). No
+   Join on forwarded or own cards, as today.
+6. **Nothing else changes.** Host binds on Send of the card (including one that
+   came back through the Apps drawer; FreeMaps keeps that window open, see
+   `returnCard(card, { stay: true })`); app → chat only for the bound sid in the
+   open chat, ephemeral (`sendEphemeral`, the Loft's path: never stored, no
+   notification, no unread count, no chat-list preview, no search entry, not in
+   backups, not forwarded); chat → app only `host: true` from the binding's
+   `hostMember` (a guest's own app tab can't send `loc` at all: `validateLoc`
+   refuses `loc` without `host: true`, and the existing "on a guest's device the
+   app tab is never the host" rule drops it); same rate limits (FreeMaps sends at
+   most one `loc` per 5 s, so ≤ 10/s is never hit); `leave` / End / sign-out /
+   chat closed end it as today.
+7. **Tests to add** in `tests/fcsync.test.mjs`: `validateLoc` parity with
+   FreeCore on `tools/test-liveloc.test.mjs`'s hostile vectors and fuzz;
+   `validateSync` still refuses every maps message; a maps live card binds with
+   its `until`, and the binding ends at `until`; `loc` relayed only from the host
+   member; FreeCore's real `startLocShare` / `joinLocShare` through two relays
+   (the viewer follows, Stop and expiry end both).
+
+FreeCore's headless check used a stand-in relay that does exactly 1–6 (two
+isolated browser contexts, a 0–500 ms "chat" delay): the viewer's marker
+followed the sharer, Stop, expiry and closing the sharer's tab each ended both
+sides, and the viewer never sent a position.
+
 ## 3. Presence bridge (what FreeCore may see)
 
 Publish **only** this, to `localStorage["fc-messenger-bridge"]` and
@@ -236,7 +309,8 @@ Links FreeCore makes from it: `/FreeMessenger/?action=new` (exists),
 6. The Apps drawer + pick listener (section 4).
 7. Event cards: date/time line, **Add to my calendar** button.
 8. Ephemeral `fc-sync` relay for watch together / listen along (the steps in
-   "Ephemeral sync" above); optional `fc-loc`.
+   "Ephemeral sync" above); FreeMaps live location on the same relay ("Live
+   location over fc-sync").
 9. Tests: the FreeCore card vectors (`FreeCore/tools/test-messenger-bridge.test.mjs`
    has hostile routes and payloads to reuse), receiving a hostile `fc`, the bridge
    never containing a username or message text, pick id/origin/timeout checks.
@@ -299,3 +373,7 @@ when FreeCore sits next to this repo; skips only those parity tests otherwise).
   Tests: `node --test tests/fcsync.test.mjs` (parity with FreeCore on its
   hostile vectors and 20,000 fuzz cases, relay rules, and FreeCore's real
   `startSync` / `joinSync` / `syncMedia` through two of these relays).
+- Update (FreeCore, 2026-12-04, later): FreeMaps live location is built on the
+  FreeCore side and reuses this relay with `app: "maps"` and a `loc` message
+  type. The messenger changes it needs are listed in "Live location over
+  fc-sync" (section 2); not done yet on this side.

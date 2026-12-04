@@ -1,6 +1,7 @@
-// Live "watch together" (FreeVideo) and "listen along" (FreeMusic): the
-// messenger's half of FreeCore's fc-sync sessions. See INTEGRATION.md,
-// "Ephemeral sync: watch together / listen along".
+// Live "watch together" (FreeVideo), "listen along" (FreeMusic) and live
+// location (FreeMaps, app "maps"): the messenger's half of FreeCore's fc-sync
+// sessions. See INTEGRATION.md, "Ephemeral sync: watch together / listen
+// along" and "Live location over fc-sync".
 //
 // A Free app tab on this site talks to us on BroadcastChannel("fc-sync"). Once
 // the user has bound a session to a chat (sent the live card there, or tapped
@@ -9,8 +10,8 @@
 // never stored, never in history, backups or on the server), and the chat's
 // come back to the app tab. Only while that chat is the open one.
 //
-// This is the messenger's OWN copy of FreeCore's validateSync rules
-// (core/messenger.js); tests/fcsync.test.mjs runs both on the same vectors.
+// This is the messenger's OWN copy of FreeCore's validateSync and validateLoc
+// rules (core/messenger.js); tests/fcsync.test.mjs runs both on the same vectors.
 // No DOM and no network: the channel, the sender, the clock and storage are
 // passed in.
 import { validateCard, cleanRoute } from "./fccard.js";
@@ -30,13 +31,27 @@ export const SYNC_LIMITS = Object.freeze({
   skewMs: 10 * 60e3,    // `at` further than this from our clock: dropped
 });
 export const SYNC_ID_RE = /^[A-Za-z0-9_-]{16,32}$/;
+// Live location (FreeMaps): its own validator; validateSync never takes "maps".
+export const LOC_APP = "maps";
+export const LOC_TYPES = Object.freeze(["hello", "join", "loc", "leave"]);
+export const LOC_LIMITS = Object.freeze({
+  raw: 512,              // characters of JSON, refused before parsing
+  accMin: 5,             // m: an accuracy is never finer than this
+  accMax: 5000,          // m: a worse fix is refused
+  maxMs: 8 * 3600e3,     // a share lasts at most this long
+  untilSlackMs: 60e3,    // `until` may be this much later than at + maxMs
+});
+// Every app whose sessions the relay carries (payloads, relay answers, stored bindings).
+export const RELAY_APPS = Object.freeze([...SYNC_APPS, LOC_APP]);
 const FROM_RE = /^[A-Za-z0-9_-]{8,32}$/;
 const ITEM_RE = /^[A-Za-z0-9\-._~!$&'()*+,;=:@%/]{1,200}$/;
 const COMMON_KEYS = ["v", "type", "sid", "app", "from", "seq", "at", "host"];
 const TYPE_KEYS = { hello: ["item", "route"], join: [], leave: [], state: ["t", "playing", "rate", "track"] };
+const LOC_TYPE_KEYS = { hello: ["until"], join: [], leave: [], loc: ["lat", "lon", "acc", "until"] };
 const own = (o, k) => o != null && Object.prototype.hasOwnProperty.call(o, k);
 const isPlain = (v) => v != null && typeof v === "object" && !Array.isArray(v);
 const finite = (n) => typeof n === "number" && Number.isFinite(n);
+const round5 = (v) => { const r = Math.round(v * 1e5) / 1e5; return r === 0 ? 0 : r; }; // no -0
 
 // What the relay itself allows (INTEGRATION.md steps 2, 5, 6, 7).
 export const RELAY_LIMITS = Object.freeze({
@@ -97,6 +112,44 @@ export function validateSync(x, { now } = {}) {
   return m;
 }
 
+// validateLoc(anything, { now }) -> a fresh, clean live location message or
+// null. Never throws. Strict like validateSync: any other key refuses it.
+export function validateLoc(x, { now } = {}) {
+  let raw = x;
+  if (typeof x !== "string") { try { raw = JSON.stringify(x); } catch (e) { return null; } }
+  if (typeof raw !== "string" || raw.length > LOC_LIMITS.raw) return null;
+  let o;
+  try { o = JSON.parse(raw); } catch (e) { return null; }
+  if (!isPlain(o)) return null;
+  const type = own(o, "type") ? o.type : null;
+  if (typeof type !== "string" || !LOC_TYPES.includes(type)) return null;
+  const allowed = new Set([...COMMON_KEYS, ...LOC_TYPE_KEYS[type]]);
+  for (const k of Object.keys(o)) if (!allowed.has(k)) return null;
+  if (o.v !== SYNC_VERSION || o.app !== LOC_APP) return null;
+  if (typeof o.sid !== "string" || !SYNC_ID_RE.test(o.sid)) return null;
+  if (typeof o.from !== "string" || !FROM_RE.test(o.from)) return null;
+  if (!Number.isSafeInteger(o.seq) || o.seq < 0 || o.seq > SYNC_LIMITS.seqMax) return null;
+  if (!finite(o.at) || o.at < 1e12 || o.at > 1e14) return null;
+  if (finite(now) && Math.abs(o.at - now) > SYNC_LIMITS.skewMs) return null;
+  if (own(o, "host") && typeof o.host !== "boolean") return null;
+  const m = { v: SYNC_VERSION, type, sid: o.sid, app: LOC_APP, from: o.from, seq: o.seq, at: o.at, host: o.host === true };
+  if (own(o, "until") || type === "loc") {
+    if (!Number.isSafeInteger(o.until) || o.until <= o.at || o.until > o.at + LOC_LIMITS.maxMs + LOC_LIMITS.untilSlackMs) return null;
+    m.until = o.until;
+  }
+  if (type === "loc") {
+    if (!m.host) return null; // only the sharer sends a position
+    if (!finite(o.lat) || o.lat < -90 || o.lat > 90) return null;
+    if (!finite(o.lon) || o.lon < -180 || o.lon > 180) return null;
+    if (!finite(o.acc) || o.acc < 0 || o.acc > LOC_LIMITS.accMax) return null;
+    m.lat = round5(o.lat); m.lon = round5(o.lon); m.acc = Math.max(LOC_LIMITS.accMin, Math.ceil(o.acc));
+  }
+  return m;
+}
+
+// Everything the relay carries: a watch / listen message or a live location one.
+export function validateRelayed(x, opts) { return validateSync(x, opts) || validateLoc(x, opts); }
+
 // Our own local-only answer, { v: 1, type: "relay", sid, app, status } (also
 // how we read another messenger tab's).
 export function validateRelay(x) {
@@ -104,19 +157,40 @@ export function validateRelay(x) {
   if (!o || o.type !== "relay") return null;
   for (const k of Object.keys(o)) if (!["v", "type", "sid", "app", "status"].includes(k)) return null;
   if (o.v !== SYNC_VERSION || typeof o.sid !== "string" || !SYNC_ID_RE.test(o.sid)) return null;
-  if (typeof o.app !== "string" || !SYNC_APPS.includes(o.app) || typeof o.status !== "string" || !RELAY_STATUSES.includes(o.status)) return null;
+  if (typeof o.app !== "string" || !RELAY_APPS.includes(o.app) || typeof o.status !== "string" || !RELAY_STATUSES.includes(o.status)) return null;
   return { v: SYNC_VERSION, type: "relay", sid: o.sid, app: o.app, status: o.status };
 }
 
 // A live card (step 1): a valid card from FreeVideo or FreeMusic whose
-// data.sync is a session id. -> { sid, app, card } or null.
-export function liveCard(x) {
+// data.sync is a session id -> { sid, app, card }; or FreeMaps' "Live
+// location" card (kind "location", data.until in the next 8 h 10 min)
+// -> { sid, app: "maps", card, until }. Anything else -> null.
+export function liveCard(x, { now = Date.now() } = {}) {
   const c = isPlain(x) ? validateCard(x) : null;
-  if (!c || !SYNC_APPS.includes(c.app) || !c.data || typeof c.data.sync !== "string" || !SYNC_ID_RE.test(c.data.sync)) return null;
-  return { sid: c.data.sync, app: c.app, card: c };
+  if (!c || !RELAY_APPS.includes(c.app) || !c.data || typeof c.data.sync !== "string" || !SYNC_ID_RE.test(c.data.sync)) return null;
+  if (c.app !== LOC_APP) return { sid: c.data.sync, app: c.app, card: c };
+  const until = c.data.until;
+  if (c.kind !== "location" || !finite(until) || !finite(now) || until <= now || until > now + LOC_LIMITS.maxMs + SYNC_LIMITS.skewMs) return null;
+  return { sid: c.data.sync, app: LOC_APP, card: c, until };
 }
-export const joinLabel = (app) => (app === "music" ? "Listen along" : "Watch together");
-export const barLabel = (app) => (app === "music" ? "Listening along" : "Watching together");
+export const joinLabel = (app) => (app === LOC_APP ? "See live location" : app === "music" ? "Listen along" : "Watch together");
+export const barLabel = (app, role) => (app === LOC_APP ? (role === "guest" ? "Seeing live location" : "Sharing live location")
+  : app === "music" ? "Listening along" : "Watching together");
+export const syncIcon = (app) => (app === LOC_APP ? "📍 " : app === "music" ? "🎧 " : "🍿 ");
+// ‹until, local time›: "14:30", or "Sat 01:15" when it isn't today.
+export function untilClock(until, now = Date.now()) {
+  const d = new Date(until);
+  if (!finite(until) || Number.isNaN(d.getTime())) return "";
+  const time = { hour: "2-digit", minute: "2-digit" };
+  try {
+    return new Date(now).toDateString() === d.toDateString() ? d.toLocaleTimeString([], time) : d.toLocaleString([], { weekday: "short", ...time });
+  } catch (e) { return d.toISOString().slice(11, 16) + " UTC"; }
+}
+// The question Join asks before a live location binds (INTEGRATION.md step 5).
+export function locJoinText(name, until, now = Date.now()) {
+  return "See " + name + "'s live location? While this chat is open, FreeMessenger passes their position from their FreeMaps to yours until " +
+    untilClock(until, now) + ". Your own location isn't shared.";
+}
 
 // A payload from the chat (step 6): exactly { kind, app, sid, m } (plus the
 // group id the transport adds), at most RELAY_LIMITS.payload of JSON.
@@ -127,7 +201,7 @@ export function cleanSyncPayload(p) {
   try { raw = JSON.stringify(p); } catch (e) { return null; }
   if (typeof raw !== "string" || raw.length > RELAY_LIMITS.payload) return null;
   for (const k of Object.keys(p)) if (!["kind", "app", "sid", "m", "gid"].includes(k)) return null;
-  if (p.kind !== "fc-sync" || typeof p.app !== "string" || !SYNC_APPS.includes(p.app)) return null;
+  if (p.kind !== "fc-sync" || typeof p.app !== "string" || !RELAY_APPS.includes(p.app)) return null;
   if (typeof p.sid !== "string" || !SYNC_ID_RE.test(p.sid) || !isPlain(p.m)) return null;
   return { app: p.app, sid: p.sid, m: p.m };
 }
@@ -177,7 +251,7 @@ export function syncRelay({ channel = null, send, openChat, chatOk = () => true,
         const chat = pack.chat(b.chat);
         const hostMember = b.role === "guest" ? pack.member(b.chat, b.hostMember) : undefined;
         if (typeof chat !== "string" || !chat || (b.role === "guest" && (typeof hostMember !== "string" || !hostMember))) continue;
-        list.push({ sid: b.sid, app: b.app, chat, role: b.role, hostMember, since: b.since });
+        list.push({ sid: b.sid, app: b.app, chat, role: b.role, hostMember, since: b.since, until: b.until || undefined });
       }
       if (list.length) storage.setItem(STORE_KEY, JSON.stringify(list)); else storage.removeItem(STORE_KEY);
     } catch (e) {}
@@ -189,38 +263,40 @@ export function syncRelay({ channel = null, send, openChat, chatOk = () => true,
     if (!Array.isArray(list)) return;
     const t = now();
     for (const x of list.slice(0, 32)) {
-      if (!isPlain(x) || typeof x.sid !== "string" || !SYNC_ID_RE.test(x.sid) || !SYNC_APPS.includes(x.app)) continue;
+      if (!isPlain(x) || typeof x.sid !== "string" || !SYNC_ID_RE.test(x.sid) || !RELAY_APPS.includes(x.app)) continue;
       if (typeof x.chat !== "string" || !x.chat || x.chat.length > 80 || (x.role !== "host" && x.role !== "guest")) continue;
       if (x.role === "guest" && (typeof x.hostMember !== "string" || !x.hostMember || x.hostMember.length > 80)) continue;
       if (!finite(x.since) || x.since > t + 60e3 || t - x.since > RELAY_LIMITS.maxAgeMs) continue;
+      // A live location ends at its `until`: one that has passed isn't restored.
+      if (x.app === LOC_APP && (!finite(x.until) || x.until <= t || x.until > t + LOC_LIMITS.maxMs + SYNC_LIMITS.skewMs)) continue;
       let chat = null, host = "";
       try {
         chat = pack.unchat(x.chat);
         if (x.role === "guest") host = pack.unmember(chat, x.hostMember);
       } catch (e) { chat = null; }
       if (typeof chat !== "string" || !chat || (x.role === "guest" && (typeof host !== "string" || !host)) || !ok(chat)) continue;
-      bindings.set(x.sid, newBinding(x.sid, x.app, chat, x.role, host, x.since));
+      bindings.set(x.sid, newBinding(x.sid, x.app, chat, x.role, host, x.since, x.app === LOC_APP ? x.until : 0));
     }
     save();
   }
-  function newBinding(sid, app, chat, role, hostMember, since = now()) {
+  function newBinding(sid, app, chat, role, hostMember, since = now(), until = 0) {
     const t = now();
-    return { sid, app, chat, role, hostMember: role === "guest" ? hostMember : "", since, heard: false, quietSince: t, lastApp: 0,
+    return { sid, app, chat, role, hostMember: role === "guest" ? hostMember : "", since, until, heard: false, quietSince: t, lastApp: 0,
       appFrom: "", appSeq: -1, posted: "", out: windowLimiter(RELAY_LIMITS.outPerSec, 1000, now), queued: null, flush: 0 };
   }
 
   function bind(card, chat, role, hostMember) {
-    const lc = liveCard(card);
+    const lc = liveCard(card, { now: now() });
     if (!lc || typeof chat !== "string" || !chat) return null;
     if (role === "guest" && (typeof hostMember !== "string" || !hostMember)) return null;
     const old = bindings.get(lc.sid);
     if (old) drop(old);
-    const b = newBinding(lc.sid, lc.app, chat, role, hostMember);
+    const b = newBinding(lc.sid, lc.app, chat, role, hostMember, now(), lc.app === LOC_APP ? lc.until : 0);
     bindings.set(b.sid, b);
     save();
     tell(b, statusOf(b));
     changed();
-    return { sid: b.sid, app: b.app, chat: b.chat, role: b.role };
+    return { sid: b.sid, app: b.app, chat: b.chat, role: b.role, ...(b.until ? { until: b.until } : {}) };
   }
   function drop(b) {
     if (b.flush) { clearT(b.flush); b.flush = 0; }
@@ -234,7 +310,7 @@ export function syncRelay({ channel = null, send, openChat, chatOk = () => true,
     const b = bindings.get(sid);
     if (!b) return false;
     if (tellChat && b.appFrom && b.chat === open() && ok(b.chat)) {
-      const leave = validateSync({ v: SYNC_VERSION, type: "leave", sid: b.sid, app: b.app, from: b.appFrom, seq: b.appSeq + 1, at: now(), host: b.role === "host" });
+      const leave = validateRelayed({ v: SYNC_VERSION, type: "leave", sid: b.sid, app: b.app, from: b.appFrom, seq: b.appSeq + 1, at: now(), host: b.role === "host" });
       if (leave) toChat(b, leave);
     }
     drop(b);
@@ -248,14 +324,14 @@ export function syncRelay({ channel = null, send, openChat, chatOk = () => true,
     try { send(b.chat, { kind: "fc-sync", app: b.app, sid: b.sid, m }); } catch (e) {}
   }
   function outgoing(b, m) {
-    if (m.type !== "state") {
+    if (m.type !== "state" && m.type !== "loc") {
       // hello / join / leave are rare and needed: counted, never refused.
       b.out.take();
       toChat(b, m);
       return;
     }
     if (b.out.take()) { b.queued = null; toChat(b, m); return; }
-    // Over the limit: only the newest state waits for room.
+    // Over the limit: only the newest state (or position) waits for room.
     b.queued = m;
     if (!b.flush) {
       b.flush = setT(() => {
@@ -277,7 +353,7 @@ export function syncRelay({ channel = null, send, openChat, chatOk = () => true,
       if (otherReady.size > 256) otherReady.clear();
       return;
     }
-    const m = validateSync(data, { now: now() });
+    const m = validateRelayed(data, { now: now() });
     if (!m) return;
     const b = bindings.get(m.sid);
     if (!b || b.app !== m.app) {
@@ -317,7 +393,7 @@ export function syncRelay({ channel = null, send, openChat, chatOk = () => true,
     const b = bindings.get(p.sid);
     if (!b || b.chat !== chat || b.app !== p.app || chat !== open()) return false;
     if (limited(chat + "\n" + sender, RELAY_LIMITS.inPerSender) || limited(chat, RELAY_LIMITS.inPerChat)) return false;
-    const m = validateSync(p.m, { now: now() });
+    const m = validateRelayed(p.m, { now: now() });
     if (!m || m.sid !== p.sid || m.app !== p.app) return false;
     if (m.host && (b.role !== "guest" || sender !== b.hostMember)) return false;
     post(m);
@@ -335,12 +411,14 @@ export function syncRelay({ channel = null, send, openChat, chatOk = () => true,
     }
     changed();
   }
-  // Once a second or so: silence, age and chats that are gone.
+  // Once a second or so: silence, age, a live location's end time and chats
+  // that are gone.
   function tick() {
     const t = now();
     for (const b of [...bindings.values()]) {
       if (!ok(b.chat)) end(b.sid);
       else if (t - b.since > RELAY_LIMITS.maxAgeMs) end(b.sid);
+      else if (b.app === LOC_APP && !(t < b.until)) end(b.sid);
       else if (b.heard ? t - b.lastApp > RELAY_LIMITS.silenceMs : t - b.quietSince > RELAY_LIMITS.firstContactMs) end(b.sid);
     }
   }
@@ -359,7 +437,7 @@ export function syncRelay({ channel = null, send, openChat, chatOk = () => true,
     fromApp, fromChat, chatChanged, tick, end,
     endChat(chat) { let n = 0; for (const b of [...bindings.values()]) if (b.chat === chat && end(b.sid)) n++; return n; },
     endAll(opts) { for (const b of [...bindings.values()]) end(b.sid, opts); try { storage && storage.removeItem(STORE_KEY); } catch (e) {} },
-    bound: (sid) => { const b = bindings.get(sid); return b ? { sid: b.sid, app: b.app, chat: b.chat, role: b.role, hostMember: b.hostMember } : null; },
+    bound: (sid) => { const b = bindings.get(sid); return b ? { sid: b.sid, app: b.app, chat: b.chat, role: b.role, hostMember: b.hostMember, ...(b.until ? { until: b.until } : {}) } : null; },
     forChat: (chat) => [...bindings.values()].filter((b) => b.chat === chat).map((b) => ({ sid: b.sid, app: b.app, role: b.role })),
     get size() { return bindings.size; },
   };

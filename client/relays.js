@@ -46,7 +46,7 @@ export function looksCaptive(res) {
   const type = (res.headers && res.headers.get && res.headers.get("content-type")) || "";
   return res.ok && /html/i.test(type);
 }
-async function ownSiteCaptive() {
+export async function ownSiteCaptive() {
   if (typeof fetch !== "function" || typeof location === "undefined" || !/^https?:$/.test(location.protocol || "")) return false;
   try {
     const ctl = typeof AbortController === "function" ? new AbortController() : null;

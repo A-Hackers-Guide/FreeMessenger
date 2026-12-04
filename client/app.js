@@ -4198,7 +4198,7 @@ function fcCardEl(card, chatId, m) {
     const join = document.createElement("button");
     join.type = "button";
     join.className = "fc-join";
-    join.textContent = (live.app === "music" ? "🎧 " : "🍿 ") + FcSync.joinLabel(live.app);
+    join.textContent = FcSync.syncIcon(live.app) + FcSync.joinLabel(live.app);
     join.onclick = (e) => { e.stopPropagation(); askJoinSync(chatId, c, m.from); };
     box.appendChild(join);
   }
@@ -4448,12 +4448,12 @@ function renderSyncBar() {
     row.className = "fc-sync-row";
     const t = document.createElement("span");
     t.className = "grow";
-    t.textContent = (s.app === "music" ? "🎧 " : "🍿 ") + FcSync.barLabel(s.app);
+    t.textContent = FcSync.syncIcon(s.app) + FcSync.barLabel(s.app, s.role);
     const end = document.createElement("button");
     end.type = "button";
     end.className = "link";
     end.textContent = "End";
-    end.setAttribute("aria-label", "End " + FcSync.barLabel(s.app).toLowerCase());
+    end.setAttribute("aria-label", "End " + FcSync.barLabel(s.app, s.role).toLowerCase());
     end.onclick = (e) => { e.stopPropagation(); fcSync.end(s.sid, { tellChat: true }); };
     row.append(t, end);
     bar.appendChild(row);
@@ -4477,7 +4477,8 @@ function askJoinSync(chatId, card, hostMember) {
   h.textContent = FcSync.joinLabel(live.app);
   const p = document.createElement("p");
   p.dir = "auto";
-  p.textContent = (music ? "Listen along with " : "Watch together with ") + chatTitle(chatId) + "? While this chat is open, FreeMessenger passes play, pause, seeking and speed between your " + appName + " and theirs. Nothing else is shared.";
+  p.textContent = live.app === FcSync.LOC_APP ? FcSync.locJoinText(chatTitle(chatId), live.until)
+    : (music ? "Listen along with " : "Watch together with ") + chatTitle(chatId) + "? While this chat is open, FreeMessenger passes play, pause, seeking and speed between your " + appName + " and theirs. Nothing else is shared.";
   const row = document.createElement("div");
   row.className = "row";
   const close = () => { try { closeDialog(d); } catch {} if (d.parentNode) d.parentNode.removeChild(d); };
@@ -6318,8 +6319,11 @@ function fetchPendingBig() {
 
 function showAdminRequest(ev) {
   const box = $("announce");
+  // The same request can arrive twice (the app's connection and the admin panel's sealed answers).
+  if (!ev || typeof ev.rid !== "string" || [...box.querySelectorAll(".admin-request")].some((x) => x.dataset.rid === ev.rid)) return;
   const item = document.createElement("div");
   item.className = "announce-item admin-request";
+  item.dataset.rid = ev.rid;
   const title = document.createElement("strong");
   title.textContent = "🔐 Admin access request";
   const text = document.createElement("p");
@@ -6333,8 +6337,18 @@ function showAdminRequest(ev) {
   no.className = "ghost small danger-text";
   no.textContent = "Ban";
   const done = () => { item.remove(); box.hidden = !box.children.length; };
-  yes.onclick = () => { Admin.decide(ev.rid, true); done(); };
-  no.onclick = () => { Admin.decide(ev.rid, false); done(); };
+  // Stays up until the answer gets through (a strict network can drop it), and one tap at a time.
+  const answer = async (approve) => {
+    if (yes.disabled) return;
+    yes.disabled = no.disabled = true;
+    try {
+      if (await Admin.decide(ev.rid, approve)) done();
+    } finally {
+      yes.disabled = no.disabled = false;
+    }
+  };
+  yes.onclick = () => answer(true);
+  no.onclick = () => answer(false);
   row.append(no, yes);
   item.append(title, text, row);
   box.appendChild(item);

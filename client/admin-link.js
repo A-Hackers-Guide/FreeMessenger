@@ -24,6 +24,13 @@ import * as FC from "./fwd-crypto.js";
 const NO_RETRY = new Set(["invite", "announce", "restart-relay", "recovery-make", "backup", "unlock", "grant-admin"]);
 const SLOW = new Set(["messages", "recent", "search", "file", "proxy-log", "overview", "security"]);
 const NO_UNLOCK = new Set(["device-unlock", "request", "request-status", "unlock"]);
+// Requests that only read: safe to send two ways at once.
+const READ = new Set(["whoami", "overview", "messages", "recent", "search", "file", "proxy-log", "security", "reports", "settings", "announcements", "pc", "request-status"]);
+const HEDGE_MS = 5000;     // a read the app's connection hasn't answered by then is sent sealed too
+const SUSPECT_MS = 30e3;   // after the app's connection didn't answer at all, it's tried last for this long
+const RIDE_OUT_MS = 12e3;  // nothing answered: tried again for this long before saying so
+const RIDE_OUT_KINDS = new Set(["unreachable", "not-connected", "dropped", "session", "slow", "silent"]);
+const READ_GIVE_UP_MS = 25e3; // a read: once every sealed way failed, the app's connection gets this long in all
 const TRANSIENT = /^(offline|timeout|session|network|relay \d+)$/i;
 const WRONG_RELAY = /only while the home server is on/i;
 const BAD_FOR_MS = 60e3;
@@ -36,6 +43,19 @@ export class AdminError extends Error {
 }
 
 const secs = (ms) => (ms / 1000).toFixed(1) + " s";
+
+// The same request (same action, same details) while one is still on its
+// way: the panel waits for that one instead of sending it again.
+export function inflightKey(action, extra) {
+  const norm = (v) => (v && typeof v === "object" && !Array.isArray(v)
+    ? Object.keys(v).sort().reduce((o, k) => ((o[k] = norm(v[k])), o), {})
+    : Array.isArray(v) ? v.map(norm) : v);
+  return action + " " + JSON.stringify(norm(extra || {}));
+}
+
+// How long a fetched account list is shown without fetching it again.
+export const FRESH_MS = 60e3;
+export const freshEnough = (at, t) => !!at && t - at >= 0 && t - at < FRESH_MS;
 
 // What each failure means, for the person and for the diagnostics line.
 const REASONS = {
@@ -53,13 +73,20 @@ const REASONS = {
   banned: "says this account is banned",
   user: "doesn't know this account",
   bad: "didn't understand the request",
+  captive: "a Wi-Fi sign-in page answered instead",
+  offline: "this device is offline",
+  silent: "connected, but not answering",
 };
 
 export function createAdminLink(d) {
   const now = d.now || (() => Date.now());
   const sleep = d.sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
   const waitDirectMs = d.waitDirectMs === undefined ? 4000 : d.waitDirectMs;
+  const hedgeMs = d.hedgeMs === undefined ? HEDGE_MS : d.hedgeMs;
+  const rideOutMs = d.rideOutMs === undefined ? RIDE_OUT_MS : d.rideOutMs;
+  const giveUpMs = d.readGiveUpMs === undefined ? READ_GIVE_UP_MS : d.readGiveUpMs;
   const fc = d.crypto || FC;
+  const offlineNow = d.offline || (() => typeof navigator !== "undefined" && navigator.onLine === false);
   const sessions = new Map(); // target url -> sealed session
   const opening = new Map();  // target url -> promise of a session being opened
   const badUntil = new Map(); // target url -> time to skip it until
@@ -68,6 +95,7 @@ export function createAdminLink(d) {
   let direct = { conn: null, nonce: null };   // where device-unlock last worked on the app's connection
   let lastPath = null;
   let lastTries = [];
+  let suspect = { conn: null, until: 0 };     // the app's connection, when it just failed to answer at all
 
   // ---------- the app's own connection ----------
 
@@ -93,7 +121,7 @@ export function createAdminLink(d) {
       async send(msg, timeout) {
         const r = await c.op("admin", msg, { timeout });
         if (r && r.error && (TRANSIENT.test(r.error) || WRONG_RELAY.test(r.error))) {
-          throw new AdminError(r.error, { kind: WRONG_RELAY.test(r.error) ? "not-connected" : r.error === "session" ? "session" : "dropped", sent: r.error !== "session" });
+          throw new AdminError(r.error, { kind: WRONG_RELAY.test(r.error) ? "not-connected" : r.error === "session" ? "session" : "dropped", sent: r.error !== "session", timedOut: r.error === "timeout" });
         }
         return r || {};
       },
@@ -140,8 +168,10 @@ export function createAdminLink(d) {
     let r;
     try {
       r = await d.request(endpoint(t), body, timeout);
-    } catch {
-      throw new AdminError("network", { kind: "unreachable", sent: body.op === "call" });
+    } catch (e) {
+      // A sign-in page answering for every site, or no network at all, isn't a block on this one way.
+      const kind = e && e.captive ? "captive" : offlineNow() ? "offline" : "unreachable";
+      throw new AdminError("network", { kind, sent: body.op === "call" && kind !== "captive" });
     }
     if (!r.ok) throw new AdminError((r.data && r.data.error) || "relay " + r.status, { kind: failure(r), sent: false, status: r.status });
     return r.data || {};
@@ -228,16 +258,27 @@ export function createAdminLink(d) {
     return r;
   }
 
+  // A failure while unlocking means the request itself was never sent, so
+  // it's safe to try it another way even when it can't be repeated.
+  async function unlockFirst(ch, timeout) {
+    try {
+      return await unlockOn(ch, Math.min(timeout, 20000));
+    } catch (e) {
+      if (e instanceof AdminError) e.sent = false;
+      throw e;
+    }
+  }
+
   async function runOn(ch, msg, timeout) {
     if (trusted && !NO_UNLOCK.has(msg.action) && !ch.unlocked) {
-      const u = await unlockOn(ch, 20000);
+      const u = await unlockFirst(ch, timeout);
       if (!u.ok) return u;
     }
     let r = await ch.send(msg, timeout);
     if (r.needApproval && trusted && !NO_UNLOCK.has(msg.action)) {
       // The home PC forgot this session (it restarted, or the session timed out): unlock again once.
       ch.unlocked = false;
-      const u = await unlockOn(ch, 20000);
+      const u = await unlockFirst(ch, timeout);
       if (!u.ok) return u;
       r = await ch.send(msg, timeout);
     }
@@ -261,60 +302,161 @@ export function createAdminLink(d) {
       return r;
     };
     const once = !NO_RETRY.has(action);
+    const read = READ.has(action);
+    const sealedOk = fc.supported();
+    let settled = false;        // a hedged read: the first answer wins, the other is ignored
+    let waitingOn = null;       // the app's connection, while a request on it has no answer yet
+    let gaveUp = null;          // a thrown failure (dropped / auth / banned) ends every way at once
+    const stop = (e) => { gaveUp = gaveUp || e; return gaveUp; };
 
     // 1. The app's own connection to the home PC. If it's reconnecting, give it a moment.
-    const app = d.conn();
-    const reconnecting = !app || (!app.ready && d.isPrimaryConn(app));
-    const sealedWays = fc.supported() ? targets() : [];
-    let c = directConn();
-    if (!c && reconnecting) { warm(sealedWays); c = await waitDirect(waitDirectMs, sealedWays); }
-    for (let attempt = 0; c && attempt < 2; attempt++) {
-      const t0 = now();
-      try {
-        return done(directChannel(c), await runOn(directChannel(c), msg, timeout));
-      } catch (e) {
-        if (!(e instanceof AdminError)) throw e;
-        note("direct connection", e.kind, now() - t0);
-        if (e.sent && !once) throw fail(tries, started, { dropped: true });
-        if (e.kind === "not-connected") break;
-        warm(sealedWays);
-        c = await waitDirect(waitDirectMs, sealedWays);
-      }
-    }
-    if (!c) note("direct connection", "not-connected", 0);
-
-    // 2 and 3. Sealed requests: straight to the home PC, then through each backup.
-    if (!fc.supported()) throw fail(tries, started, {});
-    const list = targets();
-    warm(list);
-    for (let i = 0; i < list.length; i++) {
-      const t = list[i];
-      const ch = sealedChannel(t);
-      // Still opening (an address that doesn't answer)? Don't wait for it when a later way is ready.
-      if (!sessions.has(t.url) && opening.has(t.url)) {
+    // Gives undefined when it's time to try the sealed ways instead.
+    async function viaApp() {
+      const app = d.conn();
+      const reconnecting = !app || (!app.ready && d.isPrimaryConn(app));
+      const sealedWays = sealedOk ? targets() : [];
+      let c = directConn();
+      if (!c && reconnecting) { warm(sealedWays); c = await waitDirect(waitDirectMs, sealedWays); }
+      for (let attempt = 0; c && attempt < 2 && !settled && !gaveUp; attempt++) {
         const t0 = now();
-        const later = list.slice(i + 1);
-        while (opening.has(t.url) && !anyReady(later)) await sleep(50);
-        if (!sessions.has(t.url) && opening.has(t.url)) { note(t.label, "unreachable", now() - t0); continue; }
-      }
-      for (let attempt = 0; attempt < 2; attempt++) {
-        const t0 = now();
+        waitingOn = c;
         try {
-          return done(ch, await runOn(ch, msg, timeout));
+          const r = await runOn(directChannel(c), msg, timeout);
+          waitingOn = null;
+          return settled ? undefined : done(directChannel(c), r);
         } catch (e) {
+          waitingOn = null;
           if (!(e instanceof AdminError)) throw e;
-          note(t.label, e.kind, now() - t0);
-          if (e.sent && !once) throw fail(tries, started, { dropped: true });
-          if (e.kind === "auth" || e.kind === "banned") throw fail(tries, started, {});
-          // A session the home PC no longer has: open a new one and try again.
-          if (e.kind === "session" && attempt === 0) continue;
-          if (e.kind === "slow" && attempt === 0) { await sleep(2000); continue; }
-          badUntil.set(t.url, now() + BAD_FOR_MS);
-          break;
+          if (settled) return undefined;
+          note("direct connection", e.kind, now() - t0);
+          // No answer at all: the connection is probably dead without knowing it
+          // yet. Have it check itself, and don't wait on it again for a while.
+          const silent = e.timedOut || now() - t0 >= timeout * 0.9;
+          if (silent) {
+            suspect = { conn: c, until: now() + SUSPECT_MS };
+            try { if (c.wake) c.wake(); } catch {}
+          }
+          if (e.sent && !once) throw stop(fail(tries, started, { dropped: true }));
+          if (e.kind === "not-connected" || silent) break;
+          warm(sealedWays);
+          c = await waitDirect(waitDirectMs, sealedWays);
         }
       }
+      if (!c) note("direct connection", "not-connected", 0);
+      return undefined;
     }
-    throw fail(tries, started, {});
+
+    // 2 and 3. Sealed requests: straight to the home PC, then through each backup.
+    async function viaSealed() {
+      if (!sealedOk) return undefined;
+      const list = targets();
+      warm(list);
+      for (let i = 0; i < list.length && !settled && !gaveUp; i++) {
+        const t = list[i];
+        const ch = sealedChannel(t);
+        // Still opening (an address that doesn't answer)? Don't wait for it when a later way is ready.
+        if (!sessions.has(t.url) && opening.has(t.url)) {
+          const t0 = now();
+          const later = list.slice(i + 1);
+          while (opening.has(t.url) && !anyReady(later) && !settled) await sleep(50);
+          if (!sessions.has(t.url) && opening.has(t.url)) { note(t.label, "unreachable", now() - t0); continue; }
+        }
+        for (let attempt = 0; attempt < 2 && !settled && !gaveUp; attempt++) {
+          const t0 = now();
+          try {
+            const r = await runOn(ch, msg, timeout);
+            return settled ? undefined : done(ch, r);
+          } catch (e) {
+            if (!(e instanceof AdminError)) throw e;
+            if (settled) return undefined;
+            note(t.label, e.kind, now() - t0);
+            if (e.sent && !once) throw stop(fail(tries, started, { dropped: true }));
+            if (e.kind === "auth" || e.kind === "banned") throw stop(fail(tries, started, {}));
+            // A session the home PC no longer has: open a new one and try again.
+            if (e.kind === "session" && attempt === 0) continue;
+            if (e.kind === "slow" && attempt === 0) { await sleep(2000); continue; }
+            badUntil.set(t.url, now() + BAD_FOR_MS);
+            break;
+          }
+        }
+      }
+      return undefined;
+    }
+
+    // Nothing answered and nothing was sent: a network that drops out for a
+    // few seconds (a train, a lift, flaky Wi-Fi) is waited out briefly.
+    let r;
+    for (;;) {
+      const c0 = directConn();
+      const doubtful = !!c0 && suspect.conn === c0 && now() < suspect.until;
+      settled = false;
+      waitingOn = null;
+      if (read && sealedOk) {
+        // Reading changes nothing, so a slow answer on the app's connection
+        // doesn't hold things up: after a few seconds the sealed ways are tried
+        // too, and the first answer is used.
+        r = await hedge(viaApp, viaSealed, doubtful ? 0 : hedgeMs, () => { settled = true; }, () => Math.max(0, started + giveUpMs - now()));
+        if (r === undefined && waitingOn) {
+          // Every sealed way failed and the app's connection still hasn't answered: stop waiting on it.
+          settled = true;
+          note("direct connection", "silent", now() - started);
+          suspect = { conn: waitingOn, until: now() + SUSPECT_MS };
+          try { if (waitingOn.wake) waitingOn.wake(); } catch {}
+        }
+        // Answered another way while the app's connection still hasn't: it's in doubt, so
+        // the next changes go the sealed way first instead of waiting on it.
+        if (r !== undefined && lastPath !== "direct connection" && waitingOn && waitingOn === directConn()) {
+          suspect = { conn: waitingOn, until: now() + SUSPECT_MS };
+          try { if (waitingOn.wake) waitingOn.wake(); } catch {}
+        }
+      } else if (doubtful) {
+        // The app's connection just failed to answer: the sealed ways first, it last.
+        r = await viaSealed();
+        if (r === undefined && !gaveUp) r = await viaApp();
+      } else {
+        r = await viaApp();
+        if (r === undefined && !gaveUp) r = await viaSealed();
+      }
+      if (gaveUp) throw gaveUp;
+      if (r !== undefined || now() - started >= rideOutMs || offlineNow()) break;
+      if (tries.some((t) => !RIDE_OUT_KINDS.has(t.kind))) break;
+      await sleep(2500);
+    }
+    if (r === undefined) {
+      // Nothing answered. A Wi-Fi sign-in page in the way looks exactly like that from here.
+      if (d.captive && !tries.some((t) => ["captive", "offline", "no-primary", "via-unreachable", "old-primary", "old-relay", "identity"].includes(t.kind))) {
+        let cap = false;
+        try { cap = await d.captive(); } catch {}
+        if (cap) note("this network", "captive", 0);
+      }
+      throw fail(tries, started, {});
+    }
+    return r;
+  }
+
+  // Runs a, and b once a has failed or after `delay`; the first real answer
+  // (not undefined) wins. Errors from either end both at once. Once b has
+  // failed, a gets only `left()` ms more before it's given up on (undefined).
+  function hedge(a, b, delay, win, rest) {
+    return new Promise((resolve, reject) => {
+      let left = 2;
+      let bStarted = false;
+      let timer = null;
+      const finish = (r, fromB) => {
+        if (r !== undefined) { win(); clearTimeout(timer); resolve(r); return; }
+        if (--left === 0) { clearTimeout(timer); resolve(undefined); return; }
+        if (fromB) { clearTimeout(timer); timer = setTimeout(() => resolve(undefined), rest()); }
+        else startB();
+      };
+      const startB = () => {
+        if (bStarted) return;
+        bStarted = true;
+        clearTimeout(timer);
+        b().then((r) => finish(r, true), (e) => { clearTimeout(timer); reject(e); });
+      };
+      a().then(finish, (e) => { clearTimeout(timer); reject(e); });
+      if (delay <= 0) startB(); else timer = setTimeout(startB, delay);
+    });
   }
 
   function fail(tries, started, { dropped }) {
@@ -326,11 +468,13 @@ export function createAdminLink(d) {
     else if (kinds.has("banned")) message = "This account is banned on the home server.";
     else if (kinds.has("auth")) message = "The home server didn't accept this account's key. Restore your backup file on this browser.";
     else if (!fc.supported()) message = "This browser can't send sealed admin requests, and it isn't connected straight to your home server.";
+    else if (kinds.has("offline") || (offlineNow() && !kinds.has("no-primary"))) message = "This device is offline. The panel opens by itself when the network is back.";
+    else if (kinds.has("captive")) message = "This network is showing its own sign-in page (hotel, school or public Wi-Fi). Open any website in a new tab and sign in to the network; the panel then continues by itself.";
     else if (kinds.has("no-primary")) message = "Your home server is off or hasn't checked in for a few minutes. The panel opens by itself when it's back.";
-    else if (kinds.has("via-unreachable") || kinds.has("old-primary")) message = "The backup relay is reachable but can't get through to your home server right now. The panel keeps trying.";
+    else if (kinds.has("via-unreachable") || kinds.has("old-primary")) message = "The backup relay is reachable but can't get through to your home server right now.";
     else if (kinds.has("old-relay")) message = "This network blocks your home server, and the backup relay needs an update before it can pass admin requests on.";
     else if (kinds.has("identity")) message = "A relay answered, but not with your home server's key, so nothing was sent through it.";
-    else message = "Can't reach your home server or a backup relay from this network. The panel keeps trying.";
+    else message = "Can't reach your home server or a backup relay from this network right now.";
     const diag = tries.map((t) => `${t.label}: ${REASONS[t.kind] || t.kind} (${secs(t.ms)})`).join(" · ") + ` · ${secs(now() - started)} in all`;
     return new AdminError(message, { offline: !dropped, dropped: !!dropped, diag, tries });
   }

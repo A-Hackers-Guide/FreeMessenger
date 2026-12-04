@@ -149,7 +149,7 @@ test("chat payloads: exactly { kind, app, sid, m } (plus a group id), at most 1.
   const p = { kind: "fc-sync", app: "video", sid: SID, m: good };
   assert.deepEqual(S.cleanSyncPayload(p), { app: "video", sid: SID, m: good });
   assert.ok(S.cleanSyncPayload({ ...p, gid: "0f0e0d0c-0b0a-4908-8706-050403020100" }));
-  for (const bad of [{ ...p, kind: "loft" }, { ...p, app: "maps" }, { ...p, sid: "x" }, { ...p, m: "{}" }, { ...p, m: [good] }, { ...p, text: "hi" },
+  for (const bad of [{ ...p, kind: "loft" }, { ...p, app: "games" }, { ...p, app: ["maps"] }, { ...p, sid: "x" }, { ...p, m: "{}" }, { ...p, m: [good] }, { ...p, text: "hi" },
     { ...p, from: "alice" }, { ...p, mid: "x" }, { ...p, m: { ...good, pad: "x".repeat(1600) } }, null, [p], "x",
     JSON.parse('{"kind":"fc-sync","app":"video","sid":"' + SID + '","m":{},"__proto__":{"x":1}}')]) assert.equal(S.cleanSyncPayload(bad), null);
 });
@@ -578,4 +578,336 @@ test("app.js: binding only on the user's action: Send binds the host; Join asks,
   assert.match(fn("closeChat"), /syncChatChanged\(\)/);
   assert.match(app, /fcSync\.endAll\(\{ tellChat: true \}\);[^\n]*\n\s*fcBridge\.clear\(\);[^\n]*\n\s*store\.clearAll\(\)/);
   assert.match(readFileSync(new URL("../index.html", import.meta.url), "utf8"), /<div id="fc-sync-bar" class="subbar fc-sync-bar" role="status" aria-live="polite" hidden><\/div>/);
+});
+
+/* ------------------------------- 5. live location (FreeMaps, app "maps") */
+// INTEGRATION.md "Live location over fc-sync": validateLoc parity with
+// FreeCore (tools/test-liveloc.test.mjs's vectors and fuzz), validateSync still
+// refuses maps, a maps card binds with its until and ends there, `loc` only
+// from the host member, and FreeCore's real startLocShare / joinLocShare
+// through two of these relays.
+
+const H1 = 3600e3;
+const locGood = { v: 1, type: "loc", sid: SID, app: "maps", from: "peer_ABC123", seq: 7, at: NOW, host: true, lat: 51.500729, lon: -0.124626, acc: 12, until: NOW + H1 };
+// What FreeMaps' liveLocCard (FreeMaps/msgcard.js) makes.
+const liveMaps = (sid = SID, until = NOW + H1) => ({ v: 1, app: "maps", kind: "location", title: "Live location", subtitle: "Shared for 1 h · open to see it on the map",
+  route: "#/live?sync=" + sid + "&until=" + until, data: { sync: sid, live: true, until } });
+
+function locHostile() {
+  const good = locGood;
+  const LL = S.LOC_LIMITS;
+  return [
+    null, undefined, 0, "", "null", "[]", [], "{", true, "x".repeat(10),
+    { ...good, v: 2 }, { ...good, v: "1" },
+    { ...good, type: "state" }, { ...good, type: "LOC" }, { ...good, type: "relay" }, { ...good, type: "position" },
+    { ...good, app: "video" }, { ...good, app: "music" }, { ...good, app: "messenger" }, { ...good, app: ["maps"] }, { ...good, app: undefined },
+    { ...good, sid: "short" }, { ...good, sid: SID + "x".repeat(20) }, { ...good, sid: "AbCdEfGh/jKlMnOpQrStUv" },
+    { ...good, from: "a" }, { ...good, from: "has space1" }, { ...good, from: null },
+    { ...good, seq: -1 }, { ...good, seq: 1.5 }, { ...good, seq: "7" }, { ...good, seq: 2 ** 53 },
+    { ...good, at: NaN }, { ...good, at: "1765000000000" }, { ...good, at: 5 }, { ...good, at: 1e15 },
+    { ...good, at: NOW - S.SYNC_LIMITS.skewMs - 1 }, { ...good, at: NOW + S.SYNC_LIMITS.skewMs + 1 },
+    { ...good, host: "true" }, { ...good, host: 1 }, { ...good, host: false }, { ...good, host: undefined },
+    { ...good, lat: 90.0001 }, { ...good, lat: -90.0001 }, { ...good, lat: NaN }, { ...good, lat: Infinity }, { ...good, lat: "51.5" }, { ...good, lat: null }, { ...good, lat: [51] }, { ...good, lat: undefined },
+    { ...good, lon: 180.0001 }, { ...good, lon: -181 }, { ...good, lon: -Infinity }, { ...good, lon: "0" }, { ...good, lon: {} },
+    { ...good, acc: -1 }, { ...good, acc: LL.accMax + 0.1 }, { ...good, acc: NaN }, { ...good, acc: "5" }, { ...good, acc: null }, { ...good, acc: undefined },
+    { ...good, until: undefined }, { ...good, until: NOW }, { ...good, until: NOW - 1 }, { ...good, until: NOW + 0.5 }, { ...good, until: "x" },
+    { ...good, until: NOW + LL.maxMs + LL.untilSlackMs + 1 }, { ...good, until: Infinity },
+    { v: 1, type: "hello", sid: SID, app: "maps", from: "abcdefgh", seq: 1, at: NOW, until: NOW - 5 },
+    { v: 1, type: "hello", sid: SID, app: "maps", from: "abcdefgh", seq: 1, at: NOW, item: "x" },
+    { v: 1, type: "hello", sid: SID, app: "maps", from: "abcdefgh", seq: 1, at: NOW, route: "#/live" },
+    { v: 1, type: "hello", sid: SID, app: "maps", from: "abcdefgh", seq: 1, at: NOW, lat: 1, lon: 1 },
+    { v: 1, type: "join", sid: SID, app: "maps", from: "abcdefgh", seq: 1, at: NOW, lat: 1 },
+    { v: 1, type: "leave", sid: SID, app: "maps", from: "abcdefgh", seq: 1, at: NOW, acc: 5 },
+    { ...good, extra: 1 }, { ...good, constructor: 1 }, { ...good, toString: "x" }, { ...good, prototype: {} }, { ...good, name: "Ann" }, { ...good, speed: 3 }, { ...good, heading: 90 },
+    { ...good, t: 1, playing: true, rate: 1 },
+    JSON.parse('{"__proto__":{"polluted":1},"v":1,"type":"loc","sid":"' + SID + '","app":"maps","from":"peer_ABC123","seq":7,"at":' + NOW + ',"host":true,"lat":1,"lon":1,"acc":5,"until":' + (NOW + H1) + "}"),
+    '{"__proto__":{"polluted":1},"v":1,"type":"leave","sid":"' + SID + '","app":"maps","from":"peer_ABC123","seq":7,"at":' + NOW + "}",
+    { ...good, pad: "x".repeat(600) }, JSON.stringify(good) + " ".repeat(LL.raw),
+  ];
+}
+function locFuzz(n, seed) {
+  const r = rng(seed);
+  const pick = (a) => a[Math.floor(r() * a.length)];
+  const LL = S.LOC_LIMITS;
+  const junk = () => pick([undefined, null, NaN, -Infinity, Infinity, -1, 0, -0, 0.1, 5, 89.99999, 90, 90.1, -180, 180.5, 4999, 5000, 5001, 2 ** 53, 1e300, -1e300,
+    "", "x", "1", " 1", "51.5", true, false, [], [1], {}, { a: 1 }, "\u0000", "‮", "__proto__", "constructor", "x".repeat(300),
+    SID, "abcdefgh", NOW, NOW + 1, NOW + H1, NOW + LL.maxMs, NOW + LL.maxMs * 2, NOW + 1e9, "maps", "video", "loc", "hello"]);
+  const keys = ["v", "type", "sid", "app", "from", "seq", "at", "host", "lat", "lon", "acc", "until", "t", "playing", "rate", "item", "route", "__proto__", "constructor", "x", "toString", "valueOf"];
+  const bases = [locGood, { ...locGood, lat: -33.86785, lon: 151.20732, acc: 3000 },
+    { v: 1, type: "hello", sid: SID, app: "maps", from: "abcdefgh", seq: 1, at: NOW, host: true, until: NOW + 15 * 60e3 },
+    { v: 1, type: "join", sid: SID, app: "maps", from: "abcdefgh", seq: 1, at: NOW }, { v: 1, type: "leave", sid: SID, app: "maps", from: "abcdefgh", seq: 9, at: NOW }];
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    const o = JSON.parse(JSON.stringify(pick(bases)));
+    const k = 1 + Math.floor(r() * 3);
+    for (let j = 0; j < k; j++) {
+      const key = pick(keys);
+      if (r() < 0.2) delete o[key];
+      else if (key === "__proto__") Object.defineProperty(o, "__proto__", { value: junk(), enumerable: true, configurable: true, writable: true });
+      else o[key] = junk();
+    }
+    out.push(r() < 0.5 ? o : JSON.stringify(o));
+  }
+  return out;
+}
+
+test("validateLoc: valid messages pass fresh and rounded; hostile ones are refused, never thrown", () => {
+  const m = S.validateLoc(locGood, { now: NOW });
+  assert.notEqual(m, locGood);
+  assert.deepEqual(m, { ...locGood, lat: 51.50073, lon: -0.12463 });
+  assert.equal(S.validateLoc({ ...locGood, acc: 0.4 }).acc, S.LOC_LIMITS.accMin);
+  assert.equal(S.validateLoc({ ...locGood, acc: 12.1 }).acc, 13);
+  assert.equal(Object.is(S.validateLoc({ ...locGood, lat: -0.000001 }).lat, -0), false, "no -0");
+  const hello = { v: 1, type: "hello", sid: SID, app: "maps", from: "abcdefgh", seq: 0, at: NOW, host: true, until: NOW + H1 };
+  assert.deepEqual(S.validateLoc(hello), hello);
+  for (const b of locHostile()) assert.equal(S.validateLoc(b, { now: NOW }), null, JSON.stringify(b)?.slice(0, 160));
+  const cyc = { ...locGood }; cyc.self = cyc;
+  assert.equal(S.validateLoc(cyc), null);
+  assert.equal(S.validateLoc({ ...locGood, lat: 10n }), null);
+  assert.equal(S.validateLoc({ get v() { throw new Error("boom"); } }), null);
+  assert.equal({}.polluted, undefined);
+  // validateRelayed takes both kinds; a state is never a maps message.
+  assert.deepEqual(S.validateRelayed(good, { now: NOW }), S.validateSync(good, { now: NOW }));
+  assert.deepEqual(S.validateRelayed(locGood, { now: NOW }), m);
+  assert.equal(S.validateRelayed({ ...good, app: "maps" }), null);
+});
+
+test("validateSync still refuses every maps message; the watch / listen sets are unchanged", () => {
+  assert.deepEqual([...S.SYNC_APPS], ["video", "music"]);
+  assert.deepEqual([...S.SYNC_TYPES], ["hello", "join", "state", "leave"]);
+  assert.deepEqual([...S.RELAY_APPS], ["video", "music", "maps"]);
+  let valid = 0;
+  for (const x of [locGood, ...locFuzz(20000, 99)]) {
+    const label = typeof x === "string" ? x.slice(0, 160) : JSON.stringify(x)?.slice(0, 160);
+    if (S.validateLoc(x, { now: NOW })) { valid++; assert.equal(S.validateSync(x, { now: NOW }), null, label); }
+    assert.notEqual(S.validateSync(x, { now: NOW })?.app, "maps", label);
+  }
+  assert.ok(valid > 200, `some maps messages were valid (${valid}) and still refused by validateSync`);
+  // ...and validateLoc never takes a watch / listen one.
+  for (const x of fuzzCases(5000, 77)) assert.equal(S.validateLoc(x, { now: NOW }), null);
+});
+
+withCore("validateLoc / validateRelayed / validateRelay: the same answers as FreeCore's on its hostile vectors and 20,000 fuzz cases", () => {
+  let passed = 0, locs = 0;
+  for (const x of locHostile().concat([locGood], locFuzz(20000, 4242))) {
+    const a = S.validateLoc(x, { now: NOW }), b = M.validateLoc(x, { now: NOW });
+    const label = typeof x === "string" ? x.slice(0, 160) : JSON.stringify(x)?.slice(0, 160);
+    assert.deepEqual(a, b, label);
+    assert.deepEqual(S.validateRelayed(x, { now: NOW }), M.validateRelayed(x, { now: NOW }), label);
+    if (a) {
+      passed++;
+      if (a.type === "loc") locs++;
+      assert.equal(Object.getPrototypeOf(a), Object.prototype);
+      assert.ok(JSON.stringify(a).length <= S.LOC_LIMITS.raw);
+    }
+  }
+  assert.ok(passed > 200 && locs > 50, `some cases stay valid (${passed}, ${locs} positions)`);
+  assert.equal(S.LOC_APP, M.LOC_APP);
+  assert.deepEqual([...S.LOC_TYPES], [...M.LOC_TYPES]);
+  for (const k of ["raw", "accMin", "accMax", "maxMs", "untilSlackMs"]) assert.equal(S.LOC_LIMITS[k], M.LOC_LIMITS[k], k);
+  // The relay's own answers: maps too, as FreeCore reads them with the relay apps.
+  const apps = ["video", "music", "maps"];
+  for (const r of [{ v: 1, type: "relay", sid: SID, app: "maps", status: "ready" }, { v: 1, type: "relay", sid: SID, app: "maps", status: "ended" },
+    { v: 1, type: "relay", sid: SID, app: "maps", status: "live" }, { v: 1, type: "relay", sid: SID, app: "games", status: "ready" }]) assert.deepEqual(S.validateRelay(r), M.validateRelay(r, { apps }));
+  // The hostile sync vectors still agree through validateRelayed.
+  for (const x of hostile().concat(fuzzCases(2000, 555))) assert.deepEqual(S.validateRelayed(x, { now: NOW }), M.validateRelayed(x, { now: NOW }));
+});
+
+test("maps live card: FreeMaps' card is recognised with its until; expired, too-long or odd ones aren't", () => {
+  const lc = S.liveCard(liveMaps(), { now: NOW });
+  assert.deepEqual(lc, { sid: SID, app: "maps", card: Fc.validateCard(liveMaps()), until: NOW + H1 });
+  assert.ok(!JSON.stringify(lc.card).match(/lat|lon/), "the card carries no position");
+  assert.ok(S.liveCard(liveMaps(SID, NOW + 8 * H1 + 10 * 60e3), { now: NOW }), "8 h + 10 min is the limit");
+  const base = liveMaps();
+  for (const bad of [
+    liveMaps(SID, NOW), liveMaps(SID, NOW - 1), liveMaps(SID, NOW + 8 * H1 + 10 * 60e3 + 1),
+    { ...base, kind: "place" }, { ...base, kind: "watch" }, { ...base, data: { sync: SID, live: true } }, { ...base, data: { sync: SID, live: true, until: String(NOW + H1) } },
+    { ...base, data: { sync: "short", live: true, until: NOW + H1 } }, { ...base, data: { live: true, until: NOW + H1 } }, { ...base, app: "games" },
+  ]) assert.equal(S.liveCard(bad, { now: NOW }), null, JSON.stringify(bad).slice(0, 160));
+  assert.equal(S.liveCard({ ...liveVideo, app: "maps" }, { now: NOW }), null, "a watch card relabelled maps");
+  assert.equal(S.liveCard(liveVideo, { now: NOW }).until, undefined, "video / music cards are as before");
+  assert.equal(S.joinLabel("maps"), "See live location");
+  assert.equal(S.barLabel("maps", "host"), "Sharing live location");
+  assert.equal(S.barLabel("maps", "guest"), "Seeing live location");
+  assert.equal(S.barLabel("video", "guest"), "Watching together");
+  assert.equal(S.barLabel("music"), "Listening along");
+  assert.deepEqual(["maps", "music", "video"].map(S.syncIcon), ["📍 ", "🎧 ", "🍿 "]);
+  const at = new Date(2026, 11, 4, 9, 0).getTime();
+  const txt = S.locJoinText("Ann", at + 2 * H1, at);
+  assert.equal(txt, "See Ann's live location? While this chat is open, FreeMessenger passes their position from their FreeMaps to yours until " +
+    new Date(at + 2 * H1).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) + ". Your own location isn't shared.");
+  assert.match(S.untilClock(at + 20 * H1, at), /\S+ \S*\d/, "another day names it");
+  assert.equal(S.untilClock(NaN), "");
+});
+
+const lmsg = (type, extra = {}, from = "apptab_1", sid = SID) => ({ v: 1, type, sid, app: "maps", from, seq: ++seqN, at: NOW, host: false, ...extra });
+const loc = (extra = {}, from) => lmsg("loc", { host: true, lat: 51.5, lon: -0.12, acc: 8, until: NOW + H1, ...extra }, from);
+
+test("maps: the host binds on Send with the card's until; positions go to the open chat only, ephemeral and clean", () => {
+  const d = device();
+  const b = d.relay.bindHost(liveMaps(), "alice");
+  assert.deepEqual(b, { sid: SID, app: "maps", chat: "alice", role: "host", until: NOW + H1 });
+  assert.equal(d.relay.bound(SID).until, NOW + H1);
+  d.clock.advance(1);
+  assert.deepEqual(d.relays().at(-1), { v: 1, type: "relay", sid: SID, app: "maps", status: "ready" });
+  d.app(lmsg("hello", { host: true, until: NOW + H1 }));
+  d.app(loc({ lat: 51.500729 }));
+  assert.equal(d.sent.length, 2);
+  assert.deepEqual(d.sent[1], { chat: "alice", p: { kind: "fc-sync", app: "maps", sid: SID, m: S.validateLoc(d.sent[1].p.m) } });
+  assert.equal(d.sent[1].p.m.lat, 51.50073, "the validated (rounded) copy");
+  // Another chat open: nothing goes out.
+  d.st.open = "bob"; d.relay.chatChanged();
+  d.app(loc());
+  assert.equal(d.sent.length, 2);
+  // An expired card or a mislabelled one binds nothing.
+  const e = device();
+  assert.equal(e.relay.bindHost(liveMaps(SID, NOW - 1), "alice"), null);
+  assert.equal(e.relay.bindHost({ ...liveMaps(), kind: "place" }, "alice"), null);
+  assert.equal(e.relay.size, 0);
+  // Positions are rate limited like states: the newest waits.
+  const f = device();
+  f.relay.bindHost(liveMaps(), "alice");
+  for (let i = 0; i < 15; i++) f.relay.fromApp(loc({ lat: 10 + i }));
+  assert.equal(f.sent.length, 10);
+  f.clock.advance(1100);
+  assert.equal(f.sent.length, 11);
+  assert.equal(f.sent.at(-1).p.m.lat, 24);
+});
+
+test("maps: the binding ends at its until (and a stored one past its until isn't restored)", () => {
+  const d = device();
+  d.relay.bindHost(liveMaps(SID, NOW + 2 * 60e3), "alice");
+  for (let t = 0; t < 115; t += 5) { d.app(lmsg("hello", { host: true })); d.clock.advance(4999); d.relay.tick(); }
+  assert.equal(d.relay.size, 1, "still on just before until");
+  d.clock.advance(NOW + 2 * 60e3 - d.clock.now()); d.relay.tick(); d.clock.advance(1);
+  assert.equal(d.relay.size, 0, "ended at until");
+  assert.equal(d.relays().at(-1).status, "ended");
+  // Stored with until; restored before it, dropped after.
+  const storage = memStorage();
+  const pack = { chat: (id) => "tok_" + id, unchat: (t) => t.slice(4), member: (c, n) => (n === c ? "=" : null), unmember: (c, x) => (x === "=" ? c : null) };
+  let g = device({ storage, pack });
+  g.relay.bindGuest(liveMaps(SID, NOW + 10 * 60e3), "alice", "alice");
+  assert.match(storage.dump(), new RegExp('"until":' + (NOW + 10 * 60e3)));
+  g = device({ storage, pack });
+  assert.equal(g.relay.bound(SID).until, NOW + 10 * 60e3);
+  const raw = storage.dump();
+  storage.setItem("fc-sync.bindings", raw.replace(String(NOW + 10 * 60e3), String(NOW - 1)));
+  g = device({ storage, pack });
+  assert.equal(g.relay.size, 0, "expired: not restored");
+  storage.setItem("fc-sync.bindings", raw.replace(/,"until":\d+/, ""));
+  g = device({ storage, pack });
+  assert.equal(g.relay.size, 0, "a maps binding without until: not restored");
+});
+
+test("maps: loc is relayed only from the host member; a guest's tab and the host's chat can't inject one", () => {
+  const g = device({ open: "g:grp" });
+  g.relay.bindGuest(liveMaps(), "g:grp", "bob");
+  const p = (m) => ({ kind: "fc-sync", app: "maps", sid: SID, m, gid: "x" });
+  assert.equal(g.relay.fromChat("g:grp", "bob", p(loc({}, "hosttab_1"))), true, "the sharer");
+  assert.equal(g.relay.fromChat("g:grp", "mallory", p(loc({}, "fakehost1"))), false, "another member claiming host");
+  assert.equal(g.relay.fromChat("g:grp", "bob", p({ ...loc({}, "hosttab_1"), host: false })), false, "a loc without host: refused");
+  assert.equal(g.relay.fromChat("g:grp", "carol", p(lmsg("join", {}, "guesttab2"))), true, "another viewer's join");
+  assert.equal(g.relay.fromChat("g:grp", "bob", { kind: "fc-sync", app: "video", sid: SID, m: loc({}, "hosttab_1") }), false, "payload app differs");
+  assert.equal(g.relay.fromChat("g:grp", "bob", p(state({ host: true }, "hosttab_1"))), false, "a state in a maps session");
+  g.clock.advance(1);
+  const toApp = g.got.filter((x) => x.type !== "relay");
+  assert.deepEqual(toApp.map((x) => x.type), ["loc", "join"]);
+  assert.deepEqual(toApp[0], S.validateLoc(toApp[0]));
+  // The viewer's own app tab never sends a position (nor speaks as host).
+  g.relay.fromApp(loc({}, "mytab_001"));
+  g.relay.fromApp(lmsg("join", {}, "mytab_001"));
+  assert.deepEqual(g.sent.map((s) => s.p.m.type), ["join"]);
+  // On the sharer's side nobody in the chat is the host.
+  const h = device();
+  h.relay.bindHost(liveMaps(), "alice");
+  assert.equal(h.relay.fromChat("alice", "alice", { kind: "fc-sync", app: "maps", sid: SID, m: loc({}, "fakehost1") }), false);
+  // The sharer's leave from the chat ends the viewer; End sends a maps leave.
+  g.relay.fromChat("g:grp", "bob", p(lmsg("leave", { host: true }, "hosttab_1")));
+  assert.equal(g.relay.size, 0);
+  h.app(lmsg("hello", { host: true }, "apptab_7"));
+  h.relay.end(SID, { tellChat: true });
+  assert.deepEqual((({ type, app, from, host }) => ({ type, app, from, host }))(h.sent.at(-1).p.m), { type: "leave", app: "maps", from: "apptab_7", host: true });
+});
+
+withCore("maps: FreeCore's real startLocShare / joinLocShare through two of these relays: the viewer follows; Stop and expiry end both", () => {
+  function run({ durationMs, seed }) {
+    const clock = clock0();
+    const r = rng(seed);
+    const A = channelGroup(clock), B = channelGroup(clock);
+    const open = { a: "bob", b: "alice" };
+    let relayA = null, relayB = null;
+    const chatLog = [];
+    const chat = (toRelay, chatId, sender) => (c, p) => { chatLog.push({ sender, p: structuredClone(p) }); const copy = structuredClone(p); clock.setTimeout(() => toRelay().fromChat(chatId, sender, copy), Math.floor(r() * 500)); };
+    const opts = (ch, side) => ({ channel: ch("fc-sync"), openChat: () => open[side], now: clock.now, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout });
+    relayA = S.syncRelay({ ...opts(A, "a"), send: chat(() => relayB, "alice", "alice") });
+    relayB = S.syncRelay({ ...opts(B, "b"), send: chat(() => relayA, "bob", "bob") });
+    const tick = clock.setInterval(() => { relayA.tick(); relayB.tick(); }, 1000);
+    const host = M.startLocShare({ durationMs }, { channel: A, clock });
+    const card = liveMaps(host.id, host.until);
+    clock.advance(2000);
+    assert.equal(host.status, "waiting", "the card isn't sent yet");
+    assert.ok(relayA.bindHost(card, "bob"), "alice taps Send");
+    assert.equal(relayA.bound(host.id).until, host.until);
+    clock.advance(6000);
+    assert.equal(host.status, "live");
+    // Bob taps "See live location", confirms; FreeMaps opens and he confirms there.
+    assert.ok(relayB.bindGuest(card, "alice", "alice"));
+    const guest = M.joinLocShare(host.id, { until: host.until }, { channel: B, clock });
+    const seen = [];
+    guest.on((m) => { if (m.type === "loc") seen.push(m); });
+    clock.advance(6000);
+    assert.equal(guest.status, "live");
+    return { clock, host, guest, seen, relayA, relayB, chatLog, open, stop: () => clock.clearInterval(tick) };
+  }
+  // 1. The viewer follows; Stop ends both.
+  let w = run({ durationMs: H1, seed: 21 });
+  let last = null, sent = 0;
+  for (let t = 0; t < 120; t++) {
+    const fix = { lat: 51.5 + (t * 2) / 111195, lon: -0.12, accuracy: 6 };
+    if (M.locGate(last, fix, w.clock.now())) { w.host.send(fix); last = { ...M.roundLoc(fix), at: w.clock.now() }; sent++; }
+    w.clock.advance(1000);
+  }
+  w.clock.advance(1000);
+  assert.ok(sent >= 20, `positions sent (${sent})`);
+  assert.ok(w.seen.length >= sent - 1, `the viewer got them (${w.seen.length}/${sent})`);
+  assert.ok(Math.abs(w.seen.at(-1).lat - last.lat) < 1e-9, "the viewer ends where the sharer is");
+  for (const e of w.chatLog.filter((x) => x.sender === "bob")) { assert.ok(["hello", "join", "leave"].includes(e.p.m.type), e.p.m.type); assert.ok(!("lat" in e.p.m)); }
+  for (const e of w.chatLog) assert.deepEqual(Object.keys(e.p).sort(), ["app", "kind", "m", "sid"]);
+  // Bob switches chats: no positions while away; back: they come again.
+  w.open.b = "carol"; w.relayB.chatChanged();
+  const n = w.seen.length;
+  w.host.send({ lat: 52, lon: 0, accuracy: 5 }); w.clock.advance(6000);
+  assert.equal(w.seen.length, n);
+  w.open.b = "alice"; w.relayB.chatChanged();
+  w.clock.advance(6000);
+  w.host.send({ lat: 52.1, lon: 0, accuracy: 5 }); w.clock.advance(6000);
+  assert.equal(w.seen.at(-1).lat, 52.1);
+  w.host.end(); // Stop in FreeMaps
+  w.clock.advance(2000);
+  assert.equal(w.guest.status, "ended", "the sharer's Stop ends the viewer");
+  assert.equal(w.relayA.size, 0);
+  assert.equal(w.relayB.size, 0);
+  w.stop();
+  // 2. Expiry: both sessions and both bindings end at until, nobody tapping anything.
+  w = run({ durationMs: 15 * 60e3, seed: 5 });
+  w.host.send({ lat: 48.85837, lon: 2.29448, accuracy: 15 });
+  w.clock.advance(8000);
+  assert.equal(w.seen.length, 1);
+  w.clock.advance(15 * 60e3);
+  assert.equal(w.host.ended, true);
+  assert.equal(w.guest.ended, true);
+  assert.equal(w.relayA.size, 0);
+  assert.equal(w.relayB.size, 0);
+  w.stop();
+});
+
+test("app.js: maps icon, labels by role and the live location confirm", () => {
+  const el = fn("fcCardEl");
+  assert.match(el, /join\.textContent = FcSync\.syncIcon\(live\.app\) \+ FcSync\.joinLabel\(live\.app\)/);
+  const bar = fn("renderSyncBar");
+  assert.match(bar, /FcSync\.syncIcon\(s\.app\) \+ FcSync\.barLabel\(s\.app, s\.role\)/);
+  assert.doesNotMatch(app, /"🎧 " : "🍿 "/);
+  const ask = fn("askJoinSync");
+  assert.match(ask, /live\.app === FcSync\.LOC_APP \? FcSync\.locJoinText\(chatTitle\(chatId\), live\.until\)/);
+  assert.ok(ask.indexOf("locJoinText") < ask.indexOf("join.onclick"), "asked before binding");
 });

@@ -11,7 +11,7 @@ import * as BigFile from "./bigfile.js";
 import * as Relays from "./relays.js";
 import { request } from "./transport.js";
 import { store } from "./store.js";
-import { createAdminLink } from "./admin-link.js";
+import { createAdminLink, inflightKey, freshEnough } from "./admin-link.js";
 import { PRIMARY_KEY } from "./primary-key.js";
 
 const $ = (id) => document.getElementById(id);
@@ -20,6 +20,7 @@ let link = null;         // how requests reach the home PC (admin-link.js)
 let tab = "accounts";
 let trustedHere = false;
 let data = null;         // last overview
+let dataAt = 0;          // when it came
 const plain = new Map(); // archive id -> decrypted payload (or null)
 
 const when = (ts) => (ts ? new Date(ts).toLocaleString() : "—");
@@ -28,6 +29,7 @@ function el(tag, props, ...kids) {
   const e = document.createElement(tag);
   for (const [k, v] of Object.entries(props || {})) {
     if (k === "class") e.className = v;
+    else if (k === "onclick" && tag === "button") e.onclick = busyWhile(e, v);
     else if (k.startsWith("on")) e[k] = v;
     else if (v !== undefined && v !== null && v !== false) e.setAttribute(k, v === true ? "" : v);
   }
@@ -35,11 +37,31 @@ function el(tag, props, ...kids) {
   return e;
 }
 
+// A button whose action is still going is greyed out until it's done, so a
+// second tap on a slow network can't send it twice.
+function busyWhile(button, fn) {
+  return (ev) => {
+    if (button.disabled) return;
+    const r = fn(ev);
+    if (r && typeof r.then === "function") {
+      button.disabled = true;
+      button.setAttribute("aria-busy", "true");
+      r.then(() => {}, () => {}).then(() => { button.disabled = false; button.removeAttribute("aria-busy"); });
+    }
+    return r;
+  };
+}
+
 // Every request goes through the link: the app's own connection to the home
 // PC if it has one, otherwise sealed requests straight to the home PC or
 // through a backup relay. It re-unlocks this browser after a reconnect by itself.
+// The same request while one is still on its way gets that one's answer
+// instead of being sent again (a double tap, or a form saved twice).
+const inflight = new Map();
 async function call(action, extra) {
-  const r = await link.call(action, extra);
+  const key = inflightKey(action, extra);
+  if (!inflight.has(key)) inflight.set(key, link.call(action, extra).finally(() => inflight.delete(key)));
+  const r = await inflight.get(key);
   if (r.error) throw Object.assign(new Error(r.error), { needApproval: !!r.needApproval, banned: !!r.banned });
   return r;
 }
@@ -86,18 +108,20 @@ function loop(ms, fn) {
 }
 
 // A clear failure: what went wrong, which ways were tried, and a Retry button.
+let retryNow = null;     // the failure screen's Retry, run at once when the network comes back
 function failBox(body, e, retry, auto) {
   clear(body);
   const box = el("div", { class: "admin-code", role: "alert" },
     el("h3", {}, e.offline ? "Can't reach your home server" : "Something went wrong"),
     el("p", { class: "error" }, e.message || "Unknown error."),
     e.diag ? el("p", { class: "hint" }, "Tried: " + e.diag) : null,
-    el("button", { class: "primary", onclick: () => retry() }, "Retry"));
+    el("button", { class: "primary", onclick: () => { retryNow = null; retry(); } }, "Retry"));
   body.appendChild(box);
   if (auto) {
     const note = el("p", { class: "hint" }, "Trying again by itself every 15 seconds while this is open.");
     box.appendChild(note);
-    loop(15000, async () => { retry(); return false; });
+    retryNow = () => { if (box.isConnected) { retryNow = null; retry(); } };
+    loop(15000, async () => { retryNow = null; retry(); return false; });
   }
 }
 
@@ -199,15 +223,19 @@ function askSetup(body, then) {
   input.focus();
 }
 
-// The owner's quick answer to a request that just came in.
+// The owner's quick answer to a request that just came in. True once it's
+// done (or the request was already answered), so the prompt can go away;
+// false keeps the prompt up to try again.
 export async function decide(rid, approve) {
   try {
     if (!trustedHere && !(await tryDevice())) throw new Error("Open the admin panel on an approved browser first.");
     await call(approve ? "approve-browser" : "ban-request", { rid });
     ctx.toast(approve ? "Approved." : "Banned.");
     if (!$("admin").hidden && tab === "security") show("security");
+    return true;
   } catch (e) {
-    ctx.toast(e.message);
+    ctx.toast(/request is gone/i.test(e.message) ? "That request was already answered, or ran out of time." : e.message);
+    return /request is gone/i.test(e.message);
   }
 }
 
@@ -221,10 +249,15 @@ export function init(c) {
     username: () => ctx.me().username,
     signAccount: (text) => E2E.signChallenge(ctx.me(), text),
     request,
+    // A Wi-Fi sign-in page answering for every site hides as plain network errors
+    // on other sites; the app's own site and its connection can tell.
+    captive: async () => (ctx.conn() && ctx.conn().problem === "captive") || Relays.lastProblem === "captive" || (await Relays.ownSiteCaptive()),
     pinnedKey: PRIMARY_KEY,
     // Approval requests that arrive with sealed answers, for an owner whose browser is on a backup relay.
     onEvent: (ev) => { if (ev && ev.type === "admin-request" && ctx.adminRequest) ctx.adminRequest(ev); },
   });
+  // Back online (or a reconnect): a failure screen tries again now rather than in up to 15 s.
+  window.addEventListener("online", () => setTimeout(() => { if (retryNow && !$("admin").hidden) retryNow(); }, 1500));
   $("admin-close").onclick = close;
   $("admin-refresh").onclick = () => show(tab, true);
   document.querySelectorAll("#admin .tabs button").forEach((b) => (b.onclick = () => show(b.dataset.tab)));
@@ -242,12 +275,14 @@ function close() {
   stopLoop();
 }
 
-// Which way the panel is talking to the home PC, under each tab.
+// Which way the panel is talking to the home PC, and how old the account
+// list is, under each tab.
 function pathNote() {
   if (!link || !link.path) return null;
-  return el("p", { class: "hint admin-path" }, link.path === "direct connection"
+  const way = link.path === "direct connection"
     ? "Connected straight to your home server."
-    : `Connected through the ${link.path} (sealed: only your home server can read the requests).`);
+    : `Connected through the ${link.path} (sealed: only your home server can read the requests).`;
+  return el("p", { class: "hint admin-path" }, way + (dataAt ? ` Accounts as of ${new Date(dataAt).toLocaleTimeString()}.` : ""));
 }
 
 let showSeq = 0;
@@ -257,24 +292,39 @@ async function show(name, reload) {
   stopLoop();
   document.querySelectorAll("#admin .tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === name));
   const body = $("admin-body");
-  if (reload || !data) {
+  // Never show an old account list as if it were current: older than a
+  // minute, or from before a failed refresh, and it's fetched again.
+  if (reload || !data || !freshEnough(dataAt, Date.now())) {
     clear(body);
-    body.appendChild(el("p", { class: "hint" }, "Connecting to your home server…"));
+    const wait = el("p", { class: "hint", role: "status" }, "Connecting to your home server…");
+    body.appendChild(wait);
+    // On strict networks the backup relay can take a while: say so instead of a silent wait.
+    const started = Date.now();
+    const slow = setInterval(() => {
+      if (seq !== showSeq || !wait.isConnected) return clearInterval(slow);
+      const s = Math.round((Date.now() - started) / 1000);
+      wait.textContent = `Still connecting (${s} s). This network may be blocking the direct way, so the backup relay is being tried too.`;
+    }, 5000);
     try {
       // An approved browser unlocks each connection with its device key before
       // the first request (and again by itself after a reconnect).
       if (!link.trusted && (await Device.known())) { const d = await Device.get(); link.trust(d.id, (text) => Device.sign(text)); }
+      data = null;
       data = await call("overview");
+      dataAt = Date.now();
       if (!trustedHere) { const w = await call("whoami"); isSuperHere = !!w.super; trustedHere = true; }
       document.querySelectorAll("#admin .tabs [data-owner]").forEach((b) => (b.hidden = !isSuperHere));
     } catch (e) {
       if (seq !== showSeq) return;
+      data = null;
       // Not approved (the link already tried this browser's device key, if it has one).
       if (e.needApproval) {
         trustedHere = false;
         return askApproval(body, () => show(name, true));
       }
       return failBox(body, e, () => show(name, true), e.offline);
+    } finally {
+      clearInterval(slow);
     }
   }
   if (seq !== showSeq) return;
@@ -366,16 +416,16 @@ function accountCard(a) {
       btn(a.timeoutUntil > Date.now() ? "End time-out" : "Time out", () => {
         if (a.timeoutUntil > Date.now()) return act("timeout", u, { minutes: 0 }, `@${u}'s time-out ended.`);
         const m = prompt(`Time out @${u} for how many minutes? (60 = 1 hour, 1440 = 1 day)`, "60");
-        if (m && Number(m) > 0) act("timeout", u, { minutes: Number(m) }, `@${u} is timed out for ${m} minutes.`);
+        if (m && Number(m) > 0) return act("timeout", u, { minutes: Number(m) }, `@${u} is timed out for ${m} minutes.`);
       });
       btn("Ban", () => {
         if (!confirm(`Ban @${u}? They're signed out everywhere and can't sign in again. Their username stays taken.`)) return;
         const ip = confirm(`Also block @${u}'s IP addresses (${[a.lastIp, a.signupIp].filter(Boolean).join(", ") || "none known"}) from signing up or in?`);
-        act("ban", u, { ip }, `@${u} banned.`);
+        return act("ban", u, { ip }, `@${u} banned.`);
       }, "danger-text");
     }
     btn("Remove", () => {
-      if (confirm(`Remove @${u}'s account? Their username becomes free for anyone. Saved messages stay in the archive.`)) act("remove", u, {}, `@${u} removed.`);
+      if (confirm(`Remove @${u}'s account? Their username becomes free for anyone. Saved messages stay in the archive.`)) return act("remove", u, {}, `@${u} removed.`);
     }, "danger-text");
   }
   btn(a.proxy || a.admin ? "Web viewer: on" : "Web viewer: off", () => {
@@ -384,7 +434,7 @@ function accountCard(a) {
   });
   if (!a.admin) btn("Storage limit", () => {
     const v = prompt(`Storage limit for @${u} in GB (0 = unlimited, empty = the default):`, a.quotaGB == null ? "" : String(a.quotaGB));
-    if (v !== null) act("quota", u, { gb: v.trim() === "" ? null : Number(v) }, "Storage limit saved.");
+    if (v !== null) return act("quota", u, { gb: v.trim() === "" ? null : Number(v) }, "Storage limit saved.");
   });
   if (isSuperHere) btn("Login code", async () => {
     if (!confirm(`Make a one-time login code for @${u}?\n\nThey enter it on the sign-in screen to get back into @${u} on a new device. It works once, lasts 24 hours, and their old device/backup stops working after.`)) return;
@@ -396,7 +446,7 @@ function accountCard(a) {
   });
   btn("Note", () => {
     const n = prompt(`Private note about @${u} (only admins see it):`, a.note || "");
-    if (n !== null) act("note", u, { note: n }, "Note saved.");
+    if (n !== null) return act("note", u, { note: n }, "Note saved.");
   });
   return el("div", { class: "admin-card" + (a.status === "banned" ? " banned" : "") },
     el("div", { class: "admin-card-head" },
@@ -662,7 +712,7 @@ async function renderPc(body) {
   box.append(el("button", { class: "ghost small", onclick: async (ev) => {
     if (!confirm("Restart the relay on your PC? Everyone switches to the backup relay for about 30 seconds.")) return;
     ev.target.disabled = true;
-    try { await call("restart-relay"); ctx.toast("Restarting. The panel reconnects by itself in about 30 seconds."); setTimeout(() => show("pc", true), 30000); }
+    try { await call("restart-relay"); ctx.toast("Restarting. The panel reconnects by itself in about 30 seconds."); setTimeout(() => { if (!$("admin").hidden && tab === "pc") show("pc", true); }, 30000); }
     catch (e) { ctx.toast(e.message); ev.target.disabled = false; }
   } }, "🔄 Restart relay"));
 
@@ -683,9 +733,19 @@ const stat = (label, value) => el("div", { class: "stat" }, el("strong", {}, Str
 
 // ---------- security: admin sessions, approvals, bans, admins (owner only) ----------
 
-async function renderSecurity(body) {
+// Async tabs draw into their own box: if the person moves to another tab
+// before the answer comes, the late answer lands in a box that's no longer shown.
+function loadingBox(body, text) {
+  const box = el("div", {}, el("p", { class: "hint", role: "status" }, text || "Loading…"));
+  body.appendChild(box);
+  return box;
+}
+
+async function renderSecurity(page) {
+  const body = loadingBox(page);
   let r;
-  try { r = await call("security"); } catch (e) { return body.appendChild(problem(e)); }
+  try { r = await call("security"); } catch (e) { clear(body); return body.appendChild(problem(e, () => show("security"))); }
+  clear(body);
   const btn = (label, fn, cls) => el("button", { class: "ghost small " + (cls || ""), onclick: fn }, label);
   const act2 = async (action, extra, done) => {
     try { await call(action, extra); ctx.toast(done); } catch (e) { ctx.toast(e.message); }
@@ -709,7 +769,7 @@ async function renderSecurity(body) {
       el("strong", {}, `@${v.user} · ${v.device}${v.you ? " (this browser)" : ""}`),
       el("small", {}, `IP ${v.ip || "?"} · ${v.kind} · since ${when(v.since)} · last: ${v.lastAction || "—"} at ${when(v.last)}`),
       v.you ? null : btn("🚫 Ban this session", () => {
-        if (confirm(`Throw out this admin session (@${v.user}, ${v.device}, ${v.ip}) and ban that browser?`)) act2("ban-session", { id: v.id }, "Session banned.");
+        if (confirm(`Throw out this admin session (@${v.user}, ${v.device}, ${v.ip}) and ban that browser?`)) return act2("ban-session", { id: v.id }, "Session banned.");
       }, "danger-text")));
   }
 
@@ -718,13 +778,13 @@ async function renderSecurity(body) {
     body.appendChild(el("div", { class: "admin-msg" },
       el("strong", {}, "@" + a.user + (a.owner ? " (owner)" : "")),
       el("small", {}, a.owner ? "Everything, including reading messages and managing admins" : `Moderation only (can't read messages or change settings) · given by @${a.by} ${when(a.ts)}`),
-      a.owner ? null : btn("Take admin away", () => { if (confirm(`Take admin power away from @${a.user}?`)) act2("revoke-admin", { user: a.user }, "Done."); }, "danger-text")));
+      a.owner ? null : btn("Take admin away", () => { if (confirm(`Take admin power away from @${a.user}?`)) return act2("revoke-admin", { user: a.user }, "Done."); }, "danger-text")));
   }
   const who = el("input", { placeholder: "@username", class: "admin-filter", style: "max-width:220px" });
   body.appendChild(el("div", { class: "row" }, who, btn("Make admin", () => {
     const u = who.value.trim().replace(/^@/, "").toLowerCase();
     if (!u) return;
-    if (confirm(`Give @${u} admin power? They can see accounts and IP addresses and freeze, time out or ban people. Their browser still needs your approval.`)) act2("grant-admin", { user: u }, `@${u} is an admin now.`);
+    if (confirm(`Give @${u} admin power? They can see accounts and IP addresses and freeze, time out or ban people. Their browser still needs your approval.`)) return act2("grant-admin", { user: u }, `@${u} is an admin now.`);
   })));
 
   body.appendChild(el("h3", {}, `Approved admin browsers (${r.browsers.length})`));
@@ -773,7 +833,7 @@ async function renderReports(body) {
         el("div", { class: "admin-actions" },
           el("button", { class: "ghost small", onclick: () => { msgState.user = rep.reported; msgState.rows = []; show("messages"); } }, "Read their messages"),
           el("button", { class: "ghost small", onclick: () => { show("accounts"); setTimeout(() => { const f = document.querySelector(".admin-filter"); if (f) { f.value = rep.reported; f.oninput(); } }, 50); } }, "Their account"),
-          el("button", { class: "ghost small", onclick: async () => { await call("resolve-report", { n: rep.n, open: rep.status === "done" }).catch((e) => ctx.toast(e.message)); show("reports"); } },
+          el("button", { class: "ghost small", onclick: () => call("resolve-report", { n: rep.n, open: rep.status === "done" }).then(() => show("reports"), (e) => ctx.toast(e.message)) },
             rep.status === "done" ? "Reopen" : "Mark handled"))));
     }
   } catch (e) {
@@ -828,9 +888,12 @@ async function renderAlerts(body) {
 
 const SITE = "https://a-hackers-guide.github.io/FreeMessenger/";
 
-async function renderSettings(body) {
+async function renderSettings(page) {
+  const body = loadingBox(page);
   let cfg;
-  try { cfg = await call("settings"); } catch (e) { return body.appendChild(problem(e)); }
+  try { cfg = await call("settings"); } catch (e) { clear(body); return body.appendChild(problem(e, () => show("settings"))); }
+  clear(body);
+  const saved = (p, text) => p.then(() => ctx.toast(text), (e) => ctx.toast(e.message));
 
   const mode = el("select", {},
     el("option", { value: "open" }, "Anyone can sign up"),
@@ -838,7 +901,7 @@ async function renderSettings(body) {
     el("option", { value: "invite" }, "Only with an invite code"),
     el("option", { value: "closed" }, "Nobody (closed)"));
   mode.value = cfg.signupMode;
-  mode.onchange = () => call("set-settings", { signupMode: mode.value }).then(() => ctx.toast("Sign-ups updated.")).catch((e) => ctx.toast(e.message));
+  mode.onchange = () => saved(call("set-settings", { signupMode: mode.value }), "Sign-ups updated.");
 
   const invites = el("div", {});
   const drawInvites = (list) => {
@@ -850,7 +913,7 @@ async function renderSettings(body) {
         el("div", { class: "wrap" }, link),
         el("div", { class: "admin-actions" },
           el("button", { class: "ghost small", onclick: () => navigator.clipboard.writeText(link).then(() => ctx.toast("Link copied.")) }, "Copy link"),
-          el("button", { class: "ghost small danger-text", onclick: async () => { await call("delete-invite", { code: i.code }); show("settings"); } }, "Delete"))));
+          el("button", { class: "ghost small danger-text", onclick: () => call("delete-invite", { code: i.code }).then(() => { ctx.toast("Invite deleted."); show("settings"); }, (e) => ctx.toast(e.message)) }, "Delete"))));
     }
   };
   drawInvites(cfg.invites);
@@ -858,7 +921,7 @@ async function renderSettings(body) {
   const note = el("input", { placeholder: "Who it's for (optional)" });
 
   const quota = el("input", { type: "number", min: "0", step: "0.5", value: String(cfg.defaultQuotaGB), style: "width:110px" });
-  quota.onchange = () => call("set-settings", { defaultQuotaGB: Number(quota.value) }).then(() => ctx.toast("Default storage limit saved."));
+  quota.onchange = () => saved(call("set-settings", { defaultQuotaGB: Number(quota.value) }), "Default storage limit saved.");
 
   const words = el("textarea", { rows: "4", placeholder: "One word or phrase per line" });
   words.value = cfg.watchWords.join("\n");
@@ -867,8 +930,8 @@ async function renderSettings(body) {
   const annList = el("div", {});
   call("announcements").then((r) => {
     for (const a of r.announcements) annList.appendChild(el("div", { class: "admin-msg" }, el("small", {}, when(a.ts)), el("div", {}, a.text),
-      el("button", { class: "link danger-text", onclick: async () => { await call("delete-announcement", { n: a.n }); show("settings"); } }, "Delete")));
-  }).catch(() => {});
+      el("button", { class: "link danger-text", onclick: () => call("delete-announcement", { n: a.n }).then(() => { ctx.toast("Announcement deleted."); show("settings"); }, (e) => ctx.toast(e.message)) }, "Delete")));
+  }, (e) => annList.appendChild(el("p", { class: "hint" }, "Couldn't load the earlier announcements: " + e.message)));
 
   body.append(
     el("div", { class: "admin-form" },
@@ -888,12 +951,12 @@ async function renderSettings(body) {
       el("div", { class: "row" }, el("span", {}, "Default limit (GB, 0 = unlimited):"), quota),
       el("h3", {}, "Watch words"),
       words,
-      el("button", { class: "ghost small", onclick: () => call("set-settings", { watchWords: words.value.split("\n") }).then(() => ctx.toast("Watch words saved.")) }, "Save watch words"),
+      el("button", { class: "ghost small", onclick: () => saved(call("set-settings", { watchWords: words.value.split("\n") }), "Watch words saved.") }, "Save watch words"),
       el("h3", {}, "Announcement"),
       ann,
       el("button", { class: "primary small", onclick: async () => {
         if (!ann.value.trim() || !confirm("Send this to everyone?")) return;
-        await call("announce", { text: ann.value }).then(() => { ctx.toast("Sent."); show("settings"); }).catch((e) => ctx.toast(e.message));
+        return call("announce", { text: ann.value }).then(() => { ctx.toast("Sent."); show("settings"); }).catch((e) => ctx.toast(e.message));
       } }, "Send to everyone"),
       annList,
       el("h3", {}, "Backups"),

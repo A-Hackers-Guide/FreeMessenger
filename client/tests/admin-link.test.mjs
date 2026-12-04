@@ -119,6 +119,7 @@ function makeLink(primary, net, conn, extra = {}) {
     request: net.request,
     pinnedKey: null,
     waitDirectMs: 300,
+    rideOutMs: 0,
     sleep: (ms) => new Promise((r) => setTimeout(r, Math.min(ms, 20))),
   }, extra));
   link.trust("dev1", primary.device.sign);
@@ -333,4 +334,181 @@ test("a home server address that never answers doesn't hold the panel up", async
   assert.equal(link.path, "backup relay");
   assert.ok(Date.now() - t0 < 2500, "took " + (Date.now() - t0) + " ms");
   assert.match(link.tries.map((t) => t.label + "=" + t.kind).join(","), /home server over HTTPS=unreachable/);
+});
+
+// ---------- restricted networks: dead connections, sign-in pages, offline ----------
+
+// The app's connection is "up" but nothing comes back (a network that drops
+// long-held connections without saying so). Honors the timeout like transport.js.
+function deadConn(relay = "https://home.example") {
+  const c = { relay, ready: true, nonce: "n1", ops: 0, woke: 0,
+    op(type, msg, opts) { c.ops++; return new Promise((r) => setTimeout(() => r({ error: "timeout" }), (opts && opts.timeout) || 15000)); },
+    wake() { c.woke++; },
+  };
+  return c;
+}
+
+test("a read the app's dead connection doesn't answer is answered the sealed way within a few seconds", async () => {
+  const primary = await makePrimary();
+  const net = makeNet(primary, { blocked: ["home.example"] });
+  const conn = deadConn();
+  const link = makeLink(primary, net, conn, { hedgeMs: 150 });
+  const t0 = Date.now();
+  const r = await link.call("overview");
+  assert.equal(r.did, "overview");
+  assert.equal(link.path, "backup relay");
+  assert.ok(Date.now() - t0 < 3000, "took " + (Date.now() - t0) + " ms, not the 60 s timeout");
+});
+
+test("a change the dead connection didn't answer: tried once there, then sealed; the next one goes sealed first", async () => {
+  const primary = await makePrimary();
+  const net = makeNet(primary, { blocked: ["home.example"] });
+  const conn = deadConn();
+  const link = makeLink(primary, net, conn);
+  const r = await link.call("freeze", { user: "x", on: true }, { timeout: 200 });
+  assert.equal(r.did, "freeze");
+  assert.equal(link.path, "backup relay");
+  assert.equal(conn.ops, 1, "the dead connection isn't asked twice");
+  assert.equal(conn.woke, 1, "it's told to check itself");
+  assert.deepEqual(primary.log.filter((a) => a === "freeze"), ["freeze"]);
+  const t0 = Date.now();
+  assert.equal((await link.call("note", { user: "x", note: "n" })).did, "note");
+  assert.equal(conn.ops, 1, "while it's in doubt, changes go the sealed way first");
+  assert.ok(Date.now() - t0 < 1500);
+});
+
+test("something that can't be repeated: no answer to the request itself is reported as maybe-done, never re-sent", async () => {
+  const primary = await makePrimary();
+  const conn = deadConn();
+  const link = makeLink(primary, makeNet(primary), conn);
+  // Only the unlock went out on the dead connection, so the announcement itself goes the sealed way, once.
+  assert.equal((await link.call("announce", { text: "hi" }, { timeout: 150 })).did, "announce");
+  assert.deepEqual(primary.log.filter((a) => a === "announce"), ["announce"]);
+  // Already unlocked, the announcement itself is what gets no answer: maybe done, so not sent again.
+  const conn2 = makeConn(primary, "https://home.example");
+  const link2 = makeLink(primary, makeNet(primary), conn2);
+  await link2.call("overview");
+  conn2.op = (type, msg, opts) => new Promise((r) => setTimeout(() => r({ error: "timeout" }), opts.timeout));
+  await assert.rejects(link2.call("announce", { text: "again" }, { timeout: 100 }), (e) => e.dropped && /may or may not have happened/.test(e.message));
+  assert.equal(primary.log.filter((a) => a === "announce").length, 1);
+});
+
+test("a drop while unlocking isn't reported as 'may have happened': the request itself goes another way", async () => {
+  const primary = await makePrimary();
+  const conn = makeConn(primary, "https://home.example");
+  const link = makeLink(primary, makeNet(primary, { blocked: ["home.example"] }), conn, { waitDirectMs: 20 });
+  conn.dropNext = 1; // the device-unlock on the app's connection is cut
+  const r = await link.call("invite", { uses: 1 });
+  assert.equal(r.did, "invite");
+  assert.equal(link.path, "backup relay");
+  assert.deepEqual(primary.log.filter((a) => a === "invite"), ["invite"], "sent exactly once");
+});
+
+test("a Wi-Fi sign-in page answering instead: says to sign in to the network", async () => {
+  const primary = await makePrimary();
+  const net = { request: async () => { throw Object.assign(new Error("network"), { captive: true }); } };
+  const link = makeLink(primary, net, null, { waitDirectMs: 20 });
+  await assert.rejects(link.call("overview"), (e) => e.offline && /sign-in page/.test(e.message) && /Wi-Fi sign-in page answered instead/.test(e.diag) && !/home server is on/.test(e.message));
+});
+
+test("offline: says the device is offline, not that the home server is off", async () => {
+  const primary = await makePrimary();
+  const net = { request: async () => { throw new Error("network"); } };
+  const link = makeLink(primary, net, null, { waitDirectMs: 20, offline: () => true });
+  await assert.rejects(link.call("overview"), (e) => e.offline && /This device is offline/.test(e.message));
+});
+
+test("everything blocked, the app's connection dead too: one clear failure listing every way, in bounded time", async () => {
+  const primary = await makePrimary();
+  const net = makeNet(primary, { blocked: ["home.example", "backup.example", "extra.example"] });
+  const conn = deadConn();
+  const link = makeLink(primary, net, conn, { hedgeMs: 50 });
+  const t0 = Date.now();
+  await assert.rejects(link.call("security", {}, { timeout: 300 }), (e) => e.offline && /Can't reach your home server or a backup relay/.test(e.message)
+    && /direct connection/.test(e.diag) && /backup relay: blocked/.test(e.diag) && /extra relay 1: blocked/.test(e.diag));
+  assert.ok(Date.now() - t0 < 3000);
+});
+
+test("the same request while one is on its way has the same key; different details don't", async () => {
+  const { inflightKey } = await import("../admin-link.js");
+  assert.equal(inflightKey("freeze", { user: "a", on: true }), inflightKey("freeze", { on: true, user: "a" }));
+  assert.notEqual(inflightKey("freeze", { user: "a", on: true }), inflightKey("freeze", { user: "a", on: false }));
+  assert.notEqual(inflightKey("invite", { uses: 1 }), inflightKey("announce", { uses: 1 }));
+  assert.equal(inflightKey("overview"), inflightKey("overview", {}));
+});
+
+test("an account list older than a minute (or never fetched) isn't shown as current", async () => {
+  const { freshEnough, FRESH_MS } = await import("../admin-link.js");
+  assert.ok(freshEnough(1000, 1000 + FRESH_MS - 1));
+  assert.ok(!freshEnough(1000, 1000 + FRESH_MS));
+  assert.ok(!freshEnough(0, 5));
+  assert.ok(!freshEnough(5000, 1000), "a clock that went back counts as old");
+});
+
+test("after a read was answered the sealed way while the app's connection stayed silent, the next change doesn't wait on it", async () => {
+  const primary = await makePrimary();
+  const net = makeNet(primary, { blocked: ["home.example"] });
+  const conn = deadConn();
+  const link = makeLink(primary, net, conn, { hedgeMs: 100 });
+  assert.equal((await link.call("overview")).did, "overview");
+  assert.equal(conn.woke, 1, "the silent connection is told to check itself");
+  const ops = conn.ops;
+  const t0 = Date.now();
+  assert.equal((await link.call("freeze", { user: "x", on: true })).did, "freeze");
+  assert.equal(conn.ops, ops, "the change didn't go to the silent connection");
+  assert.ok(Date.now() - t0 < 1500, "took " + (Date.now() - t0) + " ms");
+});
+
+test("a read the app's connection answers quickly never goes the sealed way too", async () => {
+  const primary = await makePrimary();
+  const net = makeNet(primary);
+  const conn = makeConn(primary, "https://home.example");
+  const link = makeLink(primary, net, conn, { hedgeMs: 100 });
+  await link.call("overview");
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(net.calls.length, 0, "no sealed request was sent");
+  assert.equal(link.path, "direct connection");
+});
+
+test("a sign-in page that only shows as plain network errors is found through the app's own site", async () => {
+  const primary = await makePrimary();
+  const net = makeNet(primary, { blocked: ["home.example", "backup.example", "extra.example"] });
+  let asked = 0;
+  const link = makeLink(primary, net, null, { waitDirectMs: 20, captive: async () => { asked++; return true; } });
+  await assert.rejects(link.call("overview"), (e) => /sign-in page/.test(e.message) && /this network: a Wi-Fi sign-in page answered instead/.test(e.diag));
+  assert.equal(asked, 1);
+  // A plain block (no sign-in page) keeps the plain message.
+  const link2 = makeLink(primary, net, null, { waitDirectMs: 20, captive: async () => false });
+  await assert.rejects(link2.call("overview"), (e) => /Can't reach your home server or a backup relay/.test(e.message));
+});
+
+test("every sealed way failed and the app's connection is silent: a read gives up in bounded time, not after its 60 s timeout", async () => {
+  const primary = await makePrimary();
+  const net = makeNet(primary, { blocked: ["home.example", "backup.example", "extra.example"] });
+  const conn = deadConn();
+  const link = makeLink(primary, net, conn, { hedgeMs: 50, readGiveUpMs: 400 });
+  const t0 = Date.now();
+  await assert.rejects(link.call("overview"), (e) => e.offline && /direct connection: connected, but not answering/.test(e.diag));
+  assert.ok(Date.now() - t0 < 2000, "took " + (Date.now() - t0) + " ms");
+  assert.equal(conn.woke, 1);
+});
+
+test("a few seconds without any network: a change waits it out and goes through, once", async () => {
+  const primary = await makePrimary();
+  const inner = makeNet(primary);
+  let down = true;
+  setTimeout(() => (down = false), 400);
+  const net = { calls: [], request: (url, body, timeout) => (down ? Promise.reject(new Error("network")) : inner.request(url, body, timeout)) };
+  const link = makeLink(primary, net, null, { waitDirectMs: 20, rideOutMs: 5000, sleep: (ms) => new Promise((r) => setTimeout(r, Math.min(ms, 100))) });
+  assert.equal((await link.call("revoke-admin", { user: "bob" })).did, "revoke-admin");
+  assert.deepEqual(primary.log.filter((a) => a === "revoke-admin"), ["revoke-admin"]);
+});
+
+test("a dropout that lasts: the failure comes after the short wait, not never", async () => {
+  const primary = await makePrimary();
+  const net = { request: () => Promise.reject(new Error("network")) };
+  const link = makeLink(primary, net, null, { waitDirectMs: 20, rideOutMs: 300, sleep: (ms) => new Promise((r) => setTimeout(r, Math.min(ms, 100))) });
+  const t0 = Date.now();
+  await assert.rejects(link.call("revoke-admin", { user: "bob" }), (e) => e.offline && /right now.$/.test(e.message));
+  assert.ok(Date.now() - t0 < 2000);
 });
