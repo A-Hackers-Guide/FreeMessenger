@@ -4164,14 +4164,16 @@ function fcCardEl(card, chatId, m) {
   title.dir = "auto";
   title.textContent = c.title;
   info.append(appName, title);
-  if (c.subtitle) {
+  // An event's subtitle is its own "when · where", which the lines below show
+  // in full (with its time zone): don't say it twice.
+  const ev = c.kind === "event" ? Fc.eventLine(c) : null;
+  if (c.subtitle && !(ev && ev.when)) {
     const s = document.createElement("span");
     s.dir = "auto";
     s.textContent = c.subtitle;
     info.appendChild(s);
   }
-  if (c.kind === "event") {
-    const ev = Fc.eventLine(c);
+  if (ev) {
     if (ev.when) { const w = document.createElement("span"); w.className = "fc-when"; w.textContent = "🕒 " + ev.when; info.appendChild(w); }
     if (ev.where) { const w = document.createElement("span"); w.className = "fc-when"; w.dir = "auto"; w.textContent = "📍 " + ev.where; info.appendChild(w); }
   }
