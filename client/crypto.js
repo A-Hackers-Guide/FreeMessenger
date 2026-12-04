@@ -8,9 +8,13 @@
 // (or in a browser whose WebCrypto lacks these algorithms) it loads the
 // audited @noble libraries instead. Both produce exactly the same keys,
 // signatures and ciphertext, so the two kinds of users can talk to each other.
+//
+// Your own private keys are not read from here but from keyvault.js, which
+// keeps them as non-extractable CryptoKeys in IndexedDB wherever it can.
 
 import { utf8, fromUtf8, b64, unb64, randomBytes } from "./compat.js";
 import { safeJson } from "./logic.js";
+import { keysFor } from "./keyvault.js";
 
 const SIG = { name: "ECDSA", namedCurve: "P-256" };
 const ECDH = { name: "ECDH", namedCurve: "P-256" };
@@ -26,6 +30,8 @@ const concat = (...parts) => {
 
 // ---------- WebCrypto ----------
 
+const isCryptoKey = (k) => !!k && typeof k === "object" && !k.d && typeof k.type === "string" && "extractable" in k;
+
 const web = {
   subtle: () => window.crypto.subtle,
   async createKeys() {
@@ -39,13 +45,14 @@ const web = {
       ecdhPub: await subtle.exportKey("jwk", ecdh.publicKey),
     };
   },
+  // sigPriv / ecdhPriv: a JWK, or a non-extractable CryptoKey from the vault.
   async sign(sigPriv, bytes) {
-    const key = await this.subtle().importKey("jwk", sigPriv, SIG, false, ["sign"]);
+    const key = isCryptoKey(sigPriv) ? sigPriv : await this.subtle().importKey("jwk", sigPriv, SIG, false, ["sign"]);
     return new Uint8Array(await this.subtle().sign({ name: "ECDSA", hash: "SHA-256" }, key, bytes));
   },
   async sharedKey(ecdhPriv, theirPub) {
     const subtle = this.subtle();
-    const priv = await subtle.importKey("jwk", ecdhPriv, ECDH, false, ["deriveKey"]);
+    const priv = isCryptoKey(ecdhPriv) ? ecdhPriv : await subtle.importKey("jwk", ecdhPriv, ECDH, false, ["deriveKey"]);
     const pub = await subtle.importKey("jwk", theirPub, ECDH, false, []);
     return subtle.deriveKey({ name: "ECDH", public: pub }, priv, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
   },
@@ -137,24 +144,37 @@ export async function createIdentity(username) {
   return { username, ...(await (await engine()).createKeys()) };
 }
 
-export async function signChallenge(identity, challenge) {
-  return b64(await (await engine()).sign(identity.sigPriv, utf8(challenge)));
+// The private keys come from keyvault.js: non-extractable CryptoKeys (always
+// used with WebCrypto), or raw JWKs for the engine this browser picked.
+async function myKeys(identity) {
+  const k = await keysFor(identity);
+  return k.kind === "webcrypto"
+    ? { eng: web, sig: k.sig, ecdh: k.ecdh }
+    : { eng: await engine(), sig: k.sigPriv, ecdh: k.ecdhPriv };
 }
 
+export async function signChallenge(identity, challenge) {
+  const k = await myKeys(identity);
+  return b64(await k.eng.sign(k.sig, utf8(challenge)));
+}
+
+// Cached per (my key, their key): signing in as someone else in the same tab
+// must never reuse the previous identity's shared keys.
 const sharedKeys = new Map();
 
 async function sharedKey(identity, theirEcdhPub) {
-  const cacheKey = theirEcdhPub.x + theirEcdhPub.y;
+  const cacheKey = identity.ecdhPub.x + identity.ecdhPub.y + "|" + theirEcdhPub.x + theirEcdhPub.y;
   if (!sharedKeys.has(cacheKey)) {
-    sharedKeys.set(cacheKey, await (await engine()).sharedKey(identity.ecdhPriv, theirEcdhPub));
+    const k = await myKeys(identity);
+    sharedKeys.set(cacheKey, { eng: k.eng, key: await k.eng.sharedKey(k.ecdh, theirEcdhPub) });
   }
   return sharedKeys.get(cacheKey);
 }
 
 export async function encrypt(identity, theirEcdhPub, payload) {
-  const key = await sharedKey(identity, theirEcdhPub);
+  const { eng, key } = await sharedKey(identity, theirEcdhPub);
   const iv = randomBytes(12);
-  const ct = await (await engine()).encrypt(key, iv, utf8(JSON.stringify(payload)));
+  const ct = await eng.encrypt(key, iv, utf8(JSON.stringify(payload)));
   return JSON.stringify({ v: 1, iv: b64(iv), ct: b64(ct) });
 }
 
@@ -167,8 +187,8 @@ export async function decrypt(identity, theirEcdhPub, body) {
   if (typeof body !== "string" || body.length > MAX_ENVELOPE) throw new Error("envelope too large");
   const { iv, ct } = safeJson(body, 4);
   if (typeof iv !== "string" || typeof ct !== "string") throw new Error("bad envelope");
-  const key = await sharedKey(identity, theirEcdhPub);
-  const pt = await (await engine()).decrypt(key, unb64(iv), unb64(ct));
+  const { eng, key } = await sharedKey(identity, theirEcdhPub);
+  const pt = await eng.decrypt(key, unb64(iv), unb64(ct));
   const payload = safeJson(fromUtf8(pt));
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new Error("bad message");
   return payload;

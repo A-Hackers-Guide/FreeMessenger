@@ -1,6 +1,7 @@
 import "./compat.js";
 import * as Adapt from "./adapt.js";
 import * as E2E from "./crypto.js";
+import * as Vault from "./keyvault.js";
 import { uuid, clear, readFileText, openDialog, closeDialog, copyText, AudioCtx, canCall } from "./compat.js";
 import { request, createConnection } from "./transport.js";
 import { store, files } from "./store.js";
@@ -48,6 +49,8 @@ const SITE_URL = "https://a-hackers-guide.github.io/FreeMessenger/";
 // peers:  username -> their public encryption key
 
 let me = store.get("identity", null);
+// localStorage only ever gets the public half once the keys are in the vault.
+const saveIdentity = () => store.set("identity", Vault.forStorage(me, store.get("identity", null)));
 let chats = store.get("chats", null);
 let peers = store.get("peers", {});
 let outbox = store.get("outbox", []);
@@ -193,7 +196,10 @@ async function connect() {
   const c = createConnection({
     relay,
     username: me.username,
-    sign: (challenge) => E2E.signChallenge(me, challenge),
+    sign: (challenge) => E2E.signChallenge(me, challenge).catch((e) => {
+      if (e && e.keysMissing && !keysMissingShown) { keysMissingShown = true; toast(e.message); }
+      throw e;
+    }),
     store,
     onMessage: handleIncoming,
     onState: (on, mode) => {
@@ -227,6 +233,8 @@ async function connect() {
   });
   conn = c;
 }
+
+let keysMissingShown = false;
 
 // Moves to the home server when it comes back, and to the backup relay when
 // the home server stops answering.
@@ -3553,8 +3561,11 @@ async function changeUsername() {
   if (r.error) return toast(r.error);
   const old = me.username;
   me.username = r.username;
-  store.set("identity", me);
-  store.set("backedUp", false);
+  saveIdentity();
+  // A new backup only helps if one can still be made here; the old file keeps
+  // working either way (the relay knows your old name).
+  const canBackup = (await Vault.backupState(me)) !== "none";
+  if (canBackup) store.set("backedUp", false);
   // Tell everyone you talk to, so their chats move to the new name.
   const people = new Set();
   for (const id of Object.keys(chats)) recipients(id).forEach((n) => people.add(n));
@@ -3565,8 +3576,8 @@ async function changeUsername() {
   }
   saveChats();
   $("me-name").textContent = profileOf(old).display || "@" + r.username;
-  $("backup-banner").hidden = false;
-  toast(`You're @${r.username} now. Download a new backup file.`);
+  $("backup-banner").hidden = !canBackup;
+  toast(canBackup ? `You're @${r.username} now. Download a new backup file.` : `You're @${r.username} now. Your backup file still works.`);
   closeDialog($("settings-dialog"));
   connect();
 }
@@ -3717,11 +3728,32 @@ function download(blob, name) {
 
 // ---------- account ----------
 
-function downloadBackup() {
-  download(new Blob([JSON.stringify(Object.assign({ freemessenger: 1 }, me), null, 2)], { type: "application/json" }),
+// The backup file holds your private keys, so it's only written after you
+// say yes. Keys that are locked into this browser (keyvault.js) can't be
+// written out at all; a wrapped copy is kept only until the first backup.
+async function downloadBackup() {
+  let state = "none";
+  try { state = await Vault.backupState(me); } catch {}
+  if (state === "none") {
+    alert("Your private keys are locked inside this browser: no page or script, this one included, can copy them out. So a new backup file can't be made here.\n\nThe backup file you saved before still works, even after a username change. If you've lost it, the admin can give you a login code.");
+    store.set("backedUp", true);
+    $("backup-banner").hidden = true;
+    return;
+  }
+  if (!confirm("Download your backup file?\n\nIt contains your private keys. Anyone who gets it can read your messages and sign in as you, so keep it somewhere only you can reach, not in email or a chat." +
+    (state === "copy" ? "\n\nOnce you confirm it saved, this browser deletes its exportable copy and your keys can't be exported again." : ""))) return;
+  let data = null;
+  try { data = await Vault.exportable(me); } catch {}
+  if (!data) return toast("Couldn't read the keys for a backup in this browser.");
+  download(new Blob([JSON.stringify(Object.assign({ freemessenger: 1 }, data), null, 2)], { type: "application/json" }),
     `freemessenger-${me.username}-backup.json`);
+  data = null;
   store.set("backedUp", true);
   $("backup-banner").hidden = true;
+  if (state === "copy" && confirm("Did the backup file save?\n\nOK: delete this browser's exportable copy of your keys (recommended).\nCancel: keep it so you can download the file again.")) {
+    await Vault.dropBackupCopy();
+    toast("Backup saved. Your keys are now locked into this browser.");
+  }
 }
 
 async function importBackup(file) {
@@ -3730,10 +3762,11 @@ async function importBackup(file) {
     if (!data.freemessenger || !USERNAME.test(data.username) || !data.sigPriv || !data.ecdhPriv) throw new Error();
     const profile = await api(`/api/user/${data.username}`);
     if (profile.sigPub.x !== data.sigPub.x || profile.sigPub.y !== data.sigPub.y) throw new Error();
-    const { freemessenger, ...identity } = data;
+    const { freemessenger, vault, ...identity } = data;
     identity.username = profile.username || identity.username;
-    me = identity;
-    store.set("identity", me);
+    // You already have the file, so no exportable copy is kept.
+    me = (await Vault.protect(identity, { backupCopy: false })) || identity;
+    saveIdentity();
     store.set("backedUp", true);
     start();
   } catch {
@@ -3750,7 +3783,7 @@ function start() {
   $("me-name").textContent = mine.display || "@" + me.username;
   applyFlags();
   refreshProfile(me.username, true);
-  Admin.init({ conn: () => conn, me: () => me, toast });
+  Admin.init({ conn: () => conn, me: () => me, toast, adminRequest: (ev) => showAdminRequest(ev) });
   Stories.init({
     me: () => me.username,
     contacts: () => Object.keys(chats).filter((id) => USERNAME.test(id) && id !== me.username && !chats[id].blocked),
@@ -3935,8 +3968,8 @@ $("signup-form").onsubmit = async (e) => {
     const identity = await E2E.createIdentity(name);
     await Relays.pick();
     await api("/api/register", { username: name, sigPub: identity.sigPub, ecdhPub: identity.ecdhPub, invite: $("signup-invite").value.trim() });
-    me = identity;
-    store.set("identity", me);
+    me = (await Vault.protect(identity, { backupCopy: true })) || identity;
+    saveIdentity();
     store.set("privacyNotice4", true);
     start();
   } catch (err) {
@@ -3968,8 +4001,8 @@ $("recover-form").onsubmit = async (e) => {
     const identity = await E2E.createIdentity(name);
     await Relays.pick();
     await api("/api/recover", { username: name, code, sigPub: identity.sigPub, ecdhPub: identity.ecdhPub });
-    me = identity;
-    store.set("identity", me);
+    me = (await Vault.protect(identity, { backupCopy: true })) || identity;
+    saveIdentity();
     store.set("privacyNotice4", true);
     store.remove("syncedTo"); // pull the whole history fresh on this device
     start();
@@ -4124,6 +4157,8 @@ $("menu-btn").onclick = (e) => { e.stopPropagation(); $("menu").hidden = !$("men
 $("chat-menu-btn").onclick = openChatMenu;
 // FreeCore suite switcher (launcher.js, loaded from index.html). Falls back to
 // the FreeCore hub if the launcher couldn't load (offline, blocked).
+// The remote-access banner's close button (no inline handlers: see the CSP).
+$("remote-banner-close").onclick = () => { $("remote-banner").style.display = "none"; };
 $("freeapps-btn").onclick = (e) => {
   e.stopPropagation();
   $("menu").hidden = true;
@@ -4393,6 +4428,7 @@ $("logout-btn").onclick = async () => {
   await Push.disable(conn);
   store.clearAll();
   await files.clearAll();
+  await Vault.clear();
   location.hash = "";
   location.reload();
 };
@@ -4432,6 +4468,14 @@ if (window.launchQueue && window.launchQueue.setConsumer) {
     if (params.get("action")) runAction(params.get("action"));
     if (params.get("open") && chats[params.get("open")]) openChat(params.get("open"));
     if (shared) whenUnlocked(() => shareToChat(shared.slice(0, 8000)));
+  });
+}
+
+// Installs from before the key vault kept the private keys in localStorage.
+// Move them once; until that has been verified, the old copy keeps working.
+if (me && Vault.hasRawKeys(me)) {
+  Vault.migrate(store).then((pub) => {
+    if (pub && me && Vault.hasRawKeys(me) && me.sigPub.x === pub.sigPub.x && me.ecdhPub.x === pub.ecdhPub.x) me = Object.assign(pub, { username: me.username });
   });
 }
 

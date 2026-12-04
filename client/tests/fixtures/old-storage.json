@@ -1,0 +1,13 @@
+{
+  "_note": "Test-only keys, made for this fixture. A browser profile as FreeMessenger stored it before the key vault: localStorage strings under fm.*",
+  "webcrypto": {
+    "fm.identity": "{\"username\":\"olduser\",\"sigPriv\":{\"key_ops\":[\"sign\"],\"ext\":true,\"kty\":\"EC\",\"x\":\"-51dms-XYhaX-GlLB0ATrGtMcks5vn_MGFDE_lRszKE\",\"y\":\"NwLag9iTiNhah536Ki9Cg_mLslwXvp3v_vXX0x0XFes\",\"crv\":\"P-256\",\"d\":\"tZzsjzjU33_WbMvU3YV4OPKEyTjEkEuohLmeMQPhsZM\"},\"sigPub\":{\"key_ops\":[\"verify\"],\"ext\":true,\"kty\":\"EC\",\"x\":\"-51dms-XYhaX-GlLB0ATrGtMcks5vn_MGFDE_lRszKE\",\"y\":\"NwLag9iTiNhah536Ki9Cg_mLslwXvp3v_vXX0x0XFes\",\"crv\":\"P-256\"},\"ecdhPriv\":{\"key_ops\":[\"deriveKey\"],\"ext\":true,\"kty\":\"EC\",\"x\":\"hChvcIhN6LjM_N77UDdFUpF7AEjw3YNGu6HvJGuA2wg\",\"y\":\"ZgvT1DLrYljFAWplDRxB5QSKkHNFYWLYGxZBL48m1E4\",\"crv\":\"P-256\",\"d\":\"js5LcKbRZ5zFdIJ4gcLt3L9OJ2lkOO3rR2ioJzb-nXk\"},\"ecdhPub\":{\"key_ops\":[],\"ext\":true,\"kty\":\"EC\",\"x\":\"hChvcIhN6LjM_N77UDdFUpF7AEjw3YNGu6HvJGuA2wg\",\"y\":\"ZgvT1DLrYljFAWplDRxB5QSKkHNFYWLYGxZBL48m1E4\",\"crv\":\"P-256\"}}",
+    "fm.backedUp": "true",
+    "fm.chats": "{}",
+    "fm.peers": "{}"
+  },
+  "noble": {
+    "fm.identity": "{\"username\":\"nobleuser\",\"sigPriv\":{\"d\":\"tZzsjzjU33_WbMvU3YV4OPKEyTjEkEuohLmeMQPhsZM\",\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"-51dms-XYhaX-GlLB0ATrGtMcks5vn_MGFDE_lRszKE\",\"y\":\"NwLag9iTiNhah536Ki9Cg_mLslwXvp3v_vXX0x0XFes\",\"ext\":true},\"sigPub\":{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"-51dms-XYhaX-GlLB0ATrGtMcks5vn_MGFDE_lRszKE\",\"y\":\"NwLag9iTiNhah536Ki9Cg_mLslwXvp3v_vXX0x0XFes\",\"ext\":true},\"ecdhPriv\":{\"d\":\"js5LcKbRZ5zFdIJ4gcLt3L9OJ2lkOO3rR2ioJzb-nXk\",\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"hChvcIhN6LjM_N77UDdFUpF7AEjw3YNGu6HvJGuA2wg\",\"y\":\"ZgvT1DLrYljFAWplDRxB5QSKkHNFYWLYGxZBL48m1E4\",\"ext\":true},\"ecdhPub\":{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"hChvcIhN6LjM_N77UDdFUpF7AEjw3YNGu6HvJGuA2wg\",\"y\":\"ZgvT1DLrYljFAWplDRxB5QSKkHNFYWLYGxZBL48m1E4\",\"ext\":true}}",
+    "fm.chats": "{}"
+  }
+}

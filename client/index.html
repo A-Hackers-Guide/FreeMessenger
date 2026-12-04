@@ -2,6 +2,21 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
+  <!-- What this page may load (no inline scripts, no eval, no plugins):
+       script-src   this site + the suite launcher (pinned below with integrity)
+       style-src    'unsafe-inline' because the launcher's panel styles itself
+                    with an inline <style> and style attributes
+       img/media    data: and blob: for photos, stickers, voice notes, video
+       connect-src  https:/wss: (and http:/ws: for local and plain-http setups)
+                    because the relays can't be listed in advance: the home
+                    server's tunnel address changes on every restart, and
+                    people add their own backup relays and proxies in Settings.
+                    blob: for reading voice notes back. Calls (WebRTC/TURN)
+                    aren't covered by CSP.
+       frame-src    the web viewer and "My services" pages come from the relay
+       worker-src   sw.js only
+       frame-ancestors can't be set from a meta tag; it needs an HTTP header. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://a-hackers-guide.github.io/FreeCore/launcher.js; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self'; connect-src 'self' blob: https: wss: http: ws:; frame-src 'self' https: http:; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>FreeMessenger</title>
   <meta name="description" content="Free texting, voice and video calls in any web browser. Your username works like a phone number.">
@@ -17,6 +32,7 @@
   <meta name="application-name" content="FreeMessenger">
   <meta name="format-detection" content="telephone=no">
   <script src="app.min.js" defer></script>
+  <!-- The suite's app switcher. Same site as this page (allowed by script-src 'self'), so it isn't hash-pinned: a pin would break the menu every time the suite updates it. -->
   <script src="https://a-hackers-guide.github.io/FreeCore/launcher.js" data-button="none" data-position="top-left" data-here="messenger" defer></script>
 </head>
 <body>
@@ -25,13 +41,7 @@
     <h1>FreeMessenger</h1>
     <p>This browser is too old to run FreeMessenger. Open it in any browser from the last several years: Chrome, Firefox, Safari, Edge, Samsung Internet, Opera or Brave.</p>
   </div>
-  <script>
-    // Written for the oldest browsers on purpose: if the app couldn't start,
-    // say so instead of showing a blank page.
-    window.addEventListener && window.addEventListener("load", function () {
-      if (!window.FM_LOADED) document.getElementById("unsupported").hidden = false;
-    });
-  </script>
+  <script src="startup-check.js"></script>
   <div id="welcome" hidden>
     <div class="card">
       <div class="logo" aria-hidden="true"></div>
@@ -393,9 +403,9 @@
     </div>
   </dialog>
 
-  <div id="remote-banner" style="display:none; position: fixed; top: 0; left: 0; right: 0; background: #f97316; color: white; padding: 8px; text-align: center; z-index: 9999; font-weight: 600;">
+  <div id="remote-banner" class="remote-banner">
     <span id="remote-banner-text"></span>
-    <button type="button" style="margin-left: 12px; padding: 4px 12px; background: rgba(255,255,255,0.2); border: 1px solid white; color: white; border-radius: 4px; cursor: pointer;" onclick="this.parentElement.style.display='none';">Disconnect</button>
+    <button type="button" id="remote-banner-close">Disconnect</button>
   </div>
 
   <dialog id="look-dialog">

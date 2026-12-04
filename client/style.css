@@ -1169,3 +1169,7 @@ body.picking #messages li[data-mid] .bubble { position: relative; }
   body.picking #messages li[data-mid]:not(.system) .bubble::before { forced-color-adjust: none; }
   .stats-fill { background: Highlight; }
 }
+
+/* Remote-access banner (computers.js shows it with style.display = "block"). */
+.remote-banner { display: none; position: fixed; top: 0; left: 0; right: 0; background: #f97316; color: white; padding: 8px; text-align: center; z-index: 9999; font-weight: 600; }
+.remote-banner button { margin-left: 12px; padding: 4px 12px; background: rgba(255,255,255,0.2); border: 1px solid white; color: white; border-radius: 4px; cursor: pointer; }
