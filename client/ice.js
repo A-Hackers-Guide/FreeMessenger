@@ -58,12 +58,17 @@ export function failureReason(list, gotRelay) {
   return "Couldn't connect the call through the call relay. Try again in a moment.";
 }
 
-// Looks at a failed connection: did the browser get a call relay address?
-export async function explain(pc, list) {
+// Did the browser get an address on a call relay for this connection?
+export async function hadRelay(pc) {
   let gotRelay = false;
   try {
     const stats = await pc.getStats();
     stats.forEach((r) => { if (r.type === "local-candidate" && (r.candidateType === "relay" || r.candidateType === "relayed")) gotRelay = true; });
   } catch {}
-  return failureReason(list, gotRelay);
+  return gotRelay;
+}
+
+// Looks at a failed connection and says why.
+export async function explain(pc, list) {
+  return failureReason(list, await hadRelay(pc));
 }

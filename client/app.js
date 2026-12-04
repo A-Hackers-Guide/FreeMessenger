@@ -9,6 +9,7 @@ import * as F from "./files.js";
 import * as Push from "./push.js";
 import * as Relays from "./relays.js";
 import * as Ice from "./ice.js";
+import * as CallHeal from "./callheal.js";
 import * as Look from "./look.js";
 import * as Admin from "./admin.js";
 import * as Browser from "./browser.js";
@@ -217,6 +218,7 @@ async function connect() {
       setConnected(on, mode);
       offlineSince = on ? 0 : offlineSince || Date.now();
       if (on) {
+        callSignalUp();
         flushOutbox();
         Push.refresh(conn);
         if (flags.primary && !Relays.isBackup(c.relay)) {
@@ -3011,7 +3013,7 @@ $("members-btn").onclick = () => {
 
 // ---------- calls (WebRTC, browser to browser) ----------
 
-const call = { state: "idle", peer: null, id: null, video: false, pc: null, local: null, offer: null, pendingIce: [], started: 0, timer: null, facing: "user", screen: null };
+const call = { state: "idle", peer: null, id: null, video: false, pc: null, local: null, offer: null, pendingIce: [], started: 0, timer: null, facing: "user", screen: null, heal: null, neg: CallHeal.newState() };
 const earlyIce = new Map();
 let iceServers = null;
 
@@ -3019,17 +3021,26 @@ let iceServers = null;
 // failed fetch isn't kept (the next call asks again). On the home server the
 // backup relay is asked too: its call relay may work over port 443 on
 // networks that block the home one (ice.js).
+// fresh: reconnecting a dropped call, so fetch new logins now (the old ones
+// may have run out), but keep the old list if the network can't answer yet.
+// Several group members reconnecting at once share one fetch.
 const ICE_FOR_MS = 30 * 60e3;
-async function getIceServers() {
-  if (iceServers && Date.now() - iceServers.at < ICE_FOR_MS) return iceServers.list;
-  const ask = (base) => request(`${base}/api/ice?u=${me.username}`, undefined, 8000)
+let iceFetch = null;
+async function getIceServers(fresh = false) {
+  if (!fresh && iceServers && Date.now() - iceServers.at < ICE_FOR_MS) return iceServers.list;
+  if (iceFetch && Date.now() - iceFetch.at < 5000) return iceFetch.promise;
+  const ask = (base) => request(`${base}/api/ice?u=${me.username}`, undefined, fresh ? 4000 : 8000)
     .then((r) => (r.ok && r.data && Array.isArray(r.data.iceServers) ? r.data.iceServers : null), () => null);
   const bases = [Relays.get()];
   if (Relays.onPrimary() && Relays.BACKUP && Relays.BACKUP !== Relays.get()) bases.push(Relays.BACKUP);
-  const lists = await Promise.all(bases.map(ask));
-  const list = Ice.merge(lists);
-  if (lists.some(Boolean) && list.length) iceServers = { list, at: Date.now() };
-  return list.length ? list : Ice.FALLBACK;
+  const before = iceServers;
+  const promise = Promise.all(bases.map(ask)).then((lists) => {
+    const list = Ice.merge(lists);
+    if (lists.some(Boolean) && list.length) iceServers = { list, at: Date.now() };
+    return list.length ? list : before ? before.list : Ice.FALLBACK;
+  });
+  iceFetch = { at: Date.now(), promise };
+  return promise;
 }
 
 async function getMedia(video) {
@@ -3065,20 +3076,34 @@ async function makePeerConnection() {
     else { remote.addTrack(e.track); $("remote-video").srcObject = remote; }
   };
   // Older Firefox and Safari only report iceConnectionState.
-  const state = () => pc.connectionState ||
-    ({ completed: "connected", checking: "connecting" })[pc.iceConnectionState] || pc.iceConnectionState;
+  const state = () => CallHeal.normState(pc.connectionState, pc.iceConnectionState);
+  // Connected and then dropped (network change, a short outage): reconnect
+  // with an ICE restart, saying "Reconnecting…", and end the call only if
+  // it hasn't come back in 20 s (callheal.js).
+  const heal = CallHeal.createHealer({
+    restart: (fresh) => { if (pc === call.pc) restartCall(fresh); },
+    show: (on) => { if (pc === call.pc) setCallStatus(on ? "Reconnecting…" : duration()); },
+    isUp: () => state() === "connected",
+    fail: () => {
+      if (pc !== call.pc) return;
+      setCallStatus("Call dropped");
+      toast("The call dropped and couldn't reconnect.");
+      setTimeout(() => { if (pc === call.pc) endCall(true, "Call dropped"); }, 1500);
+    },
+  });
   pc.onconnectionstatechange = pc.oniceconnectionstatechange = () => {
     if (pc !== call.pc) return;
     const s = state();
+    heal.state(s);
     if (s === "connected") {
       if (call.state === "live") return;
       call.state = "live";
       call.started ||= Date.now();
       clearInterval(call.timer);
-      call.timer = setInterval(() => setCallStatus(duration()), 1000);
+      call.timer = setInterval(() => setCallStatus(call.heal && call.heal.healing ? "Reconnecting…" : duration()), 1000);
       setCallStatus(duration());
       showCallControls();
-    } else if (s === "disconnected") {
+    } else if (s === "disconnected" && !heal.wasUp) {
       setCallStatus("Reconnecting…");
     } else if (s === "failed") giveUp();
   };
@@ -3104,14 +3129,50 @@ async function makePeerConnection() {
     watch = setTimeout(() => { if (pc === call.pc && call.state !== "live" && state() !== "connected") giveUp(); }, CALL_CONNECT_MS);
   };
   call.pc = pc;
+  call.heal = heal;
+  call.neg = CallHeal.newState();
   call.local.getTracks().forEach((t) => pc.addTrack(t, call.local));
   $("local-video").srcObject = call.local;
   return pc;
 }
 
 async function addIce(candidate) {
-  try { await call.pc.addIceCandidate(candidate); } catch {}
+  await CallHeal.addCandidate(call.pc, call.neg, candidate);
 }
+
+// Reconnecting a dropped call: a new offer (fresh relays) or the unanswered
+// one again; the other side answers with call-reanswer. Old versions of the
+// app ignore both, and the call ends after 20 s as it would have anyway.
+async function restartCall(fresh) {
+  const pc = call.pc;
+  const peer = call.peer;
+  const id = call.id;
+  if (!pc || !peer) return;
+  await CallHeal.restartIce(pc, call.neg, {
+    fresh,
+    iceServers: () => getIceServers(true),
+    send: (sdp) => { if (pc === call.pc && online()) sendPayload(peer, { kind: "call-reoffer", callId: id, sdp }, true); },
+  });
+}
+
+// The messaging connection or the device's network changed: a call that's
+// reconnecting can send now, and one that looked fine may need to move to
+// the new network before the browser notices the old one is gone.
+let netChangeTimer = null;
+function callNetChanged() {
+  clearTimeout(netChangeTimer);
+  netChangeTimer = setTimeout(() => {
+    if (call.heal) call.heal.netChange();
+    GroupCall.netChanged();
+  }, 400);
+}
+function callSignalUp() {
+  if (call.heal) call.heal.signalUp();
+  GroupCall.signalUp();
+}
+window.addEventListener("online", callNetChanged);
+window.addEventListener("offline", callNetChanged);
+if (navigator.connection && navigator.connection.addEventListener) navigator.connection.addEventListener("change", callNetChanged);
 
 async function drainIce() {
   const list = [...call.pendingIce, ...(earlyIce.get(call.id) || [])];
@@ -3199,6 +3260,17 @@ async function handleCall(from, p, ts) {
     setCallStatus("Connecting…");
     await call.pc.setRemoteDescription({ type: "answer", sdp: p.sdp });
     await drainIce();
+  } else if (p.kind === "call-reoffer" && call.pc && call.state !== "ringing") {
+    const pc = call.pc;
+    const r = await CallHeal.takeReoffer(pc, call.neg, {
+      polite: CallHeal.polite(me.username, from),
+      sdp: p.sdp,
+      send: (sdp) => sendPayload(from, { kind: "call-reanswer", callId: p.callId, sdp }, true),
+    });
+    if (pc === call.pc && call.heal && (r === "accept" || r === "rollback" || r === "reanswer")) call.heal.answered();
+  } else if (p.kind === "call-reanswer" && call.pc) {
+    const pc = call.pc;
+    if (await CallHeal.takeReanswer(pc, call.neg, p.sdp) && pc === call.pc && call.heal) call.heal.answered();
   } else if (p.kind === "call-end") {
     endCall(false, call.state === "ringing" ? "Missed call" : undefined);
   } else if (p.kind === "call-decline") {
@@ -3227,10 +3299,11 @@ function endCall(tellPeer, note) {
     : note || (call.state === "ringing" ? "Declined call" : "Call ended");
   stopRinging();
   clearInterval(call.timer);
+  call.heal?.stop();
   call.local?.getTracks().forEach((t) => t.stop());
   call.screen?.getTracks().forEach((t) => t.stop());
   call.pc?.close();
-  Object.assign(call, { state: "idle", peer: null, id: null, pc: null, local: null, offer: null, pendingIce: [], started: 0, screen: null });
+  Object.assign(call, { state: "idle", peer: null, id: null, pc: null, local: null, offer: null, pendingIce: [], started: 0, screen: null, heal: null, neg: CallHeal.newState() });
   $("remote-video").srcObject = null;
   $("local-video").srcObject = null;
   $("call").hidden = true;

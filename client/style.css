@@ -465,6 +465,9 @@ body.panel-open #app { visibility: hidden; }
 .gcall:not(.audio) .gtile b { opacity: .25; }
 .gtile span { position: absolute; left: 10px; bottom: 8px; background: rgba(0, 0, 0, .55); padding: 2px 8px; border-radius: 8px; font-size: 13px; z-index: 1; }
 .gcall.audio .gtile video { display: none; }
+.gtile i { position: absolute; left: 10px; right: 10px; top: 10px; font-style: normal; font-size: 13px; line-height: 1.35; text-align: center; background: rgba(0, 0, 0, .65); padding: 4px 8px; border-radius: 8px; z-index: 1; }
+.gtile i[hidden] { display: none; }
+.gtile.bad { box-shadow: inset 0 0 0 2px #e5534b; }
 .gcall-invite { position: fixed; z-index: 30; left: 50%; top: 16px; transform: translateX(-50%); background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 14px; padding: 12px 14px; box-shadow: 0 10px 40px rgba(0, 0, 0, .25); display: grid; gap: 8px; width: min(420px, calc(100vw - 32px)); }
 #results li.missed small { color: var(--danger); }
 #results li .icon { font-size: 18px; }
