@@ -263,3 +263,30 @@ test("a WebSocket that went quiet after a network change is replaced, not truste
     c.close();
   } finally { mock.timers.reset(); }
 });
+
+test("back/forward cache: putting the page away is not a WebSocket failure, and it reconnects on return", async () => {
+  mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+  const page = {};
+  globalThis.addEventListener = (t, f) => { page[t] = f; };
+  globalThis.removeEventListener = (t) => { delete page[t]; };
+  try {
+    reset();
+    const store = memStore();
+    const { c } = connect(store);
+    await run(100);
+    assert.equal(c.ready, true);
+    assert.equal(c.mode, "ws");
+    for (let i = 0; i < 3; i++) {
+      page.pagehide({ persisted: true });
+      assert.equal(c.ready, false);
+      await run(60000, 500);
+      page.pageshow({ persisted: true });
+      await run(100);
+      assert.equal(c.mode, "ws", "never falls back to HTTPS because of the cache");
+      assert.equal(c.ready, true);
+    }
+    assert.equal(store.get("transport", null), null);
+    c.close();
+    assert.equal(page.pagehide, undefined);
+  } finally { delete globalThis.addEventListener; delete globalThis.removeEventListener; mock.timers.reset(); }
+});

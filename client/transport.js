@@ -341,6 +341,22 @@ export function createConnection({ relay, username, sign, store, onMessage, onSt
   };
   document.addEventListener("visibilitychange", onVisible);
 
+  // Back/forward cache: the browser closes the socket when the page is put
+  // away. That is not a network failure (it must not count towards "WebSockets
+  // are blocked"), so drop it ourselves and connect again when the page comes back.
+  const onPageHide = (e) => {
+    if (!e || !e.persisted || stopped) return;
+    if (mode === "ws") { dropWs(); setReady(false); }
+    clearTimeout(pollTimer);
+  };
+  const onPageShow = (e) => {
+    if (!e || !e.persisted || stopped) return;
+    if (mode === "ws") { if (!ws) { wsRetry = 0; startWs(); } }
+    else if (mode === "http") { clearTimeout(pollTimer); poll(); }
+  };
+  const pageEvents = typeof addEventListener === "function";
+  if (pageEvents) { addEventListener("pagehide", onPageHide); addEventListener("pageshow", onPageShow); }
+
   // ---------- what the app uses ----------
 
   // hint tells the relay whether to send a notification if the other person
@@ -357,6 +373,7 @@ export function createConnection({ relay, username, sign, store, onMessage, onSt
     clearTimeout(pollTimer);
     clearInterval(pinger);
     document.removeEventListener("visibilitychange", onVisible);
+    if (pageEvents) { removeEventListener("pagehide", onPageHide); removeEventListener("pageshow", onPageShow); }
     dropWs();
   }
 
