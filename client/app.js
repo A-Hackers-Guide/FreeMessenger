@@ -25,6 +25,7 @@ import * as Polish from "./polish.js";
 import * as Tools from "./chattools.js";
 import * as Stickers from "./stickers.js";
 import * as Quality from "./quality.js";
+import * as Everyday from "./everyday.js";
 
 window.FM_LOADED = true;
 
@@ -481,7 +482,9 @@ function receiveMessage(id, env, p) {
   }
   if (m.game) m.game.players = [env.from];
   clearTyping(id, env.from);
-  const mentioned = isGroup(id) && m.text && new RegExp("(^|[^a-z0-9_])@" + me.username + "(?![a-z0-9_])", "i").test(m.text);
+  // @you in a group, or one of your alert words anywhere (everyday.js):
+  // notifies even when the chat is muted.
+  const mentioned = (isGroup(id) && m.text && new RegExp("(^|[^a-z0-9_])@" + me.username + "(?![a-z0-9_])", "i").test(m.text)) || Everyday.alertHit(m.text);
   const c = ensureChat(id);
   if (c.archived && !c.muted) c.archived = false;
   if (mentioned) c.mentioned = true;
@@ -759,12 +762,14 @@ function setStatus(id, mid, status) {
   if (m && m.mine && (STATUS_RANK[status] || 0) > (STATUS_RANK[m.status] || 0)) patchMessage(id, mid, { status });
 }
 
-function newOutgoing(id, fields) {
+// opts.noReply: forwarded messages never pick up the reply you're writing
+// in the open chat.
+function newOutgoing(id, fields, opts) {
   const now = Date.now();
   const m = Object.assign({ mid: uuid(), from: me.username, mine: true, text: "", ts: now, status: "sending" }, fields);
   const c = chats[id];
   if (c && c.ttl) m.exp = now + c.ttl * 1000;
-  if (draft.mode === "reply") {
+  if (draft.mode === "reply" && id === active && !(opts && opts.noReply)) {
     m.reply = { mid: draft.mid, from: draft.from, text: Quality.clip(draft.text, 200) };
   }
   return m;
@@ -779,12 +784,27 @@ function sendText(id, text, extra) {
   if (m.effect) playEffect(m.effect);
   else { const fx = Tools.wordEffect(text); if (fx) playEffect(fx); }
   clearDraft();
-  const link = text.match(LINK);
+  // Undo send (everyday.js): saved here as "held" and released after a few
+  // seconds, unless you take it back first. Nothing leaves this device meanwhile.
+  const wait = Everyday.undoSeconds();
+  if (wait && !m.at) {
+    m.status = "held";
+    m.holdUntil = Date.now() + wait * 1000;
+    addMessage(id, m);
+    Everyday.hold(id, m);
+    return;
+  }
+  sendNow(id, m, true);
+}
+
+// Sends a saved outgoing text message (fresh, or released from a hold).
+function sendNow(id, m, fresh) {
+  const link = (m.text || "").match(LINK);
   // A preview is fetched by the home server, once, and sent inside the
   // message, so the people receiving it never contact the site.
   if (link && Relays.onPrimary() && conn && conn.ready) {
     m.status = "sending";
-    addMessage(id, m);
+    if (fresh) addMessage(id, m);
     Promise.race([conn.op("preview", { url: link[0] }), sleep(5000).then(() => ({}))]).then((r) => {
       if (r && r.preview) {
         m.preview = cleanExtras({ preview: r.preview }).preview;
@@ -794,13 +814,26 @@ function sendText(id, text, extra) {
     });
     return;
   }
-  addMessage(id, m);
+  if (fresh) addMessage(id, m);
   deliver(id, m);
 }
 
-function sendSpecial(id, fields) {
-  const m = newOutgoing(id, fields);
-  clearDraft();
+// A held message (undo send, or scheduled on this device) goes now. It's
+// re-read and marked "sending" first, so a second open tab won't send it too.
+function releaseMessage(id, mid) {
+  const cur = findMessage(id, mid);
+  if (!cur || cur.status !== "held") return;
+  const patch = { status: "sending", holdUntil: undefined, localAt: undefined, missed: undefined };
+  if (cur.localAt || cur.missed) patch.ts = Math.max(cur.ts, Date.now() - 1000);
+  const m = patchMessage(id, mid, patch);
+  if (!m) return;
+  if (m.file || m.poll || m.sticker || m.loc || m.card) deliver(id, m);
+  else sendNow(id, m, false);
+}
+
+function sendSpecial(id, fields, opts) {
+  const m = newOutgoing(id, fields, opts);
+  if (!(opts && opts.keepDraft)) clearDraft();
   addMessage(id, m);
   deliver(id, m);
 }
@@ -826,8 +859,8 @@ async function sendFile(id, file, extra = {}) {
       extra.voice ? { voice: true, duration: extra.duration } : {}, extra.sticker ? { sticker: true } : {}, extra.once ? { once: true } : {},
       extra.vnote ? { vnote: true, duration: extra.duration } : {}),
   });
-  if (extra.fwd) m.fwd = true;
-  clearDraft();
+  if (extra.fwd) { m.fwd = true; delete m.reply; }
+  if (!extra.fwd) clearDraft();
   addMessage(id, m);
   deliver(id, m);
 }
@@ -892,6 +925,7 @@ function flushOutbox() {
 
 const statusLabel = (m) => {
   if (!m.mine || !m.status || m.deleted) return "";
+  if (m.status === "held") return Everyday.heldLabel(m);
   if (m.status === "scheduled") return m.at > Date.now() ? "⏰ Scheduled for " + new Date(m.at).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "Sent";
   return { sending: "Sending…", waiting: "Will send when you're back online", sent: "Sent", delivered: "Delivered", read: "Read" }[m.status] || "";
 };
@@ -1288,7 +1322,7 @@ function renderFile(id, m, bubble) {
       const url = await blobUrl(f.fid);
       if (!url) return;
       openViewer(url, f.name, true);
-      // Gone after this look, like WhatsApp's "view once".
+      // Gone after this one look.
       setTimeout(() => {
         files.remove(f.fid);
         blobUrls.delete(f.fid);
@@ -1451,7 +1485,10 @@ function renderMessage(id, m) {
   who.className = "sr-only";
   who.textContent = (m.mine ? "You" : shortName(m.from || id)) + ", " + time(m.ts) + ": ";
   bubble.appendChild(who);
-  if (!m.mine && m.text && !m.deleted && new RegExp("@" + me.username + "\\b", "i").test(m.text)) li.classList.add("mentions-me");
+  // The same test the notifications use (everyday.js): an email address like
+  // "x@bob.com" no longer lights up for @bob, and your alert words count too.
+  if (Everyday.mentionsMe(m)) li.classList.add("mentions-me");
+  if (Everyday.isPicked(id, m.mid)) li.classList.add("picked");
   if (m.fwd && !m.deleted) {
     const f = document.createElement("div");
     f.className = "fwd";
@@ -1470,6 +1507,10 @@ function renderMessage(id, m) {
       who.textContent = m.reply.from === me.username ? "You" : shortName(m.reply.from);
       q.appendChild(who);
       q.appendChild(document.createTextNode(m.reply.text || "Attachment"));
+      // Reachable by keyboard and named for screen readers (Enter clicks it, adapt.js).
+      q.tabIndex = 0;
+      q.setAttribute("role", "button");
+      q.setAttribute("aria-label", `Reply to ${who.textContent}: ${m.reply.text || "Attachment"}. Go to that message`);
       q.onclick = (e) => { e.stopPropagation(); jumpTo(m.reply.mid); };
       bubble.appendChild(q);
     }
@@ -1536,9 +1577,10 @@ function renderMessage(id, m) {
   li.appendChild(meta);
   if (!m.deleted) {
     bubble.tabIndex = 0; // keyboard and TV remotes reach messages; Enter opens the menu (adapt.js)
+    if (Everyday.isPicking()) bubble.setAttribute("aria-pressed", Everyday.isPicked(id, m.mid) ? "true" : "false");
     bubble.onclick = (e) => {
       if (e.target.closest("a, audio, video, canvas, button, .spoiler:not(.shown)")) return;
-      if (Tools.bubbleTap(id, m, e)) return;
+      if (m.status !== "held" && Tools.bubbleTap(id, m, e)) return;
       openMessageMenu(id, m.mid, e);
     };
   }
@@ -1884,9 +1926,32 @@ function restoreReply(id, r) {
   $("draft-bar").hidden = false;
 }
 
+// ---------- where you stopped reading ----------
+//
+// Leaving a chat while scrolled up remembers the first message on screen
+// ("fm.readPos", this device only); opening it again with nothing new goes
+// back there. Reaching the latest message forgets it.
+function rememberReadPos(id) {
+  if (!id || $("convo").hidden) return;
+  const pos = store.get("readPos", {}) || {};
+  const list = $("messages");
+  let mid = null;
+  if (settings.resumePos !== false && !(win.atEnd && Polish.nearBottom())) {
+    const top = list.getBoundingClientRect().top;
+    const rows = list.querySelectorAll("li[data-mid]");
+    for (let i = 0; i < rows.length; i++) if (rows[i].getBoundingClientRect().bottom > top + 8) { mid = rows[i].dataset.mid; break; }
+  }
+  if (mid) pos[id] = mid; else if (pos[id]) delete pos[id]; else return;
+  store.set("readPos", pos);
+}
+
 function openChat(id, opts = {}) {
   const scrollTop = $("messages").scrollTop;
   const unreadBefore = active === id ? 0 : (chats[id] && chats[id].unread) || 0;
+  const resumeMid = active !== id && !opts.keepScroll && !opts.highlight && !unreadBefore && settings.resumePos !== false
+    ? (store.get("readPos", {}) || {})[id] : null;
+  if (active && active !== id) rememberReadPos(active);
+  Everyday.chatChanged(id);
   // Redrawing the same chat in place: keep the same stretch of it on screen.
   const sameChat = active === id && opts.keepScroll;
   const keepFirst = sameChat && rowAt($("messages"), false);
@@ -1940,12 +2005,18 @@ function openChat(id, opts = {}) {
     // Lots unread: start a little above the first one; newer ones load as you read down.
     from = Math.max(0, firstUnreadAt - 20);
     to = Math.min(history.length, Math.max(from + WINDOW, firstUnreadAt + 40));
+  } else if (resumeMid && at(resumeMid) !== -1 && at(resumeMid) < from + 5) {
+    const i = at(resumeMid);
+    from = Math.max(0, i - 20);
+    to = Math.min(history.length, Math.max(from + WINDOW, i + PAGE));
   }
   renderWindow(id, history, from, to);
+  const resumeEl = resumeMid && list.querySelector(`li[data-mid="${resumeMid}"]`);
   Polish.resetUnseen();
   if (opts.keepScroll) list.scrollTop = scrollTop;
   else if (opts.highlight) jumpTo(opts.highlight);
   else if (firstUnread && unreadBefore > 2 && Polish.markUnread(list, firstUnread, unreadBefore)) {}
+  else if (resumeEl && resumeEl !== rowAt(list, true)) { list.scrollTop = 0; resumeEl.scrollIntoView(true); }
   else if (list.lastElementChild) list.lastElementChild.scrollIntoView(false);
   closeSearch();
   renderChats();
@@ -1955,6 +2026,8 @@ function openChat(id, opts = {}) {
 }
 
 function closeChat() {
+  rememberReadPos(active);
+  Everyday.chatChanged(null);
   saveComposerDraft();
   $("send-text").value = "";
   active = null;
@@ -2088,6 +2161,7 @@ function openMessageMenu(id, mid, e) {
     toggleEmoji("react", { id, mid });
   };
   reacts.appendChild(more);
+  reacts.hidden = m.status === "held"; // not sent yet: nothing to react to
   const actions = $("msg-actions");
   clear(actions);
   const add = (label, fn, cls) => {
@@ -2098,6 +2172,12 @@ function openMessageMenu(id, mid, e) {
     actions.appendChild(b);
   };
   const canSend = !(chats[id] && (chats[id].left || chats[id].blocked));
+  // Waiting to go (undo send, or scheduled on this device): only what makes
+  // sense for a message nobody has yet.
+  if (m.status === "held") {
+    for (const [label, fn, cls] of Everyday.heldMenu(id, m)) add(label, fn, cls);
+    if (m.text) add("Copy text", () => copyText(m.text).then(() => toast("Copied.")));
+  } else {
   if (canSend) add("Reply", () => startReply(id, m));
   if (isGroup(id) && !m.mine && m.from) add("Reply privately", () => {
     openChat(m.from);
@@ -2107,7 +2187,10 @@ function openMessageMenu(id, mid, e) {
   if (m.text) add("Copy text", () => copyText(m.text).then(() => toast("Copied.")));
   if (!m.deleted && m.status !== "scheduled") add("🔗 Copy link", () => copyText(messageLink(id, mid)).then(() => toast("Link copied. It opens this message on devices that have this chat.")));
   if (m.text && Powerups.canSpeak()) add("🔊 Read aloud", () => Powerups.speak(m.text));
-  if (!m.deleted && m.status !== "scheduled") add("Forward", () => openForward(id, m));
+  if (!m.deleted && m.status !== "scheduled" && !m.game && !(m.file && m.file.once)) add("Forward", () => openForward(id, m));
+  const replies = m.deleted ? 0 : Everyday.repliesTo(id, mid).length;
+  if (replies) add(`💬 Replies (${replies})`, () => Everyday.showReplies(id, mid));
+  add("☑️ Select", () => Everyday.startPicking(id, mid));
   if (m.mine) add("ℹ️ Message info", () => messageInfo(id, m));
   add("⏰ Remind me", () => remindMenu(id, m));
   add(Tools.isLater(id, mid) ? "🔖 Remove from Read later" : "🔖 Read later", () => Tools.toggleLater(id, m));
@@ -2137,6 +2220,7 @@ function openMessageMenu(id, mid, e) {
   }, "danger-text");
   if (!m.mine && m.from) add("Report to admin", () => reportMessage(id, m), "danger-text");
   add("Delete for me", () => deleteMessage(id, mid, false), "danger-text");
+  }
   menu.hidden = false;
   const r = menu.getBoundingClientRect();
   // Opened from the keyboard (no pointer position): under the message instead.
@@ -2462,6 +2546,9 @@ function mainChatMenu() {
   if (isBroadcast(id)) items.push(["Edit recipients", () => openGroupDialog(id, "broadcast")]);
   items.push(["Photos, files and links", () => openMedia(id)]);
   items.push(["📅 Jump to a date", () => jumpToDate(id)]);
+  items.push(["☑️ Select messages", () => Everyday.startPicking(id)]);
+  items.push(["@ Mentions of you", () => Everyday.showMentions(id)]);
+  items.push(["📊 Chat stats", () => Everyday.showStats(id)]);
   items.push([`🔔 Notification sound: ${toneLabel(c.tone || settings.tone || "pop")}`, () => {
     Quality.pickSound({ title: "🔔 Sound for " + chatTitle(id), tones: TONES, current: c.tone || null, allowDefault: true, defaultLabel: toneLabel(settings.tone || "pop"), defaultKey: settings.tone || "pop",
       play: (k) => playTone(k, true), done: (k) => { if (k) c.tone = k; else delete c.tone; saveChats(); toast("Sound for this chat: " + toneLabel(c.tone || settings.tone || "pop") + "."); } });
@@ -2559,6 +2646,7 @@ function mainChatMenu() {
       store.remove("chat." + id);
       delete chats[id];
       saveChats();
+      Folders.forget(id); // folders kept listing (and counting) deleted chats
       closeChat();
     }, "danger-text"]);
   }
@@ -3525,6 +3613,7 @@ function openSettings() {
   fillPrivacyControls();
   Polish.fillSettings();
   Tools.fillSettings();
+  Everyday.fillSettings();
   openDialog($("settings-dialog"));
   updateLookPreview();
 }
@@ -4188,8 +4277,43 @@ $("scroll-bottom").onclick = () => showLatest(true);
 $("tour-btn").onclick = () => { closeDialog($("settings-dialog")); setTimeout(() => Quality.tour(true), 50); };
 $("tone-btn").onclick = () => Quality.pickSound({ tones: TONES, current: settings.tone || "pop", play: (k) => playTone(k, true),
   done: (k) => { settings.tone = k || "pop"; store.set("settings", settings); $("tone-btn").textContent = toneLabel(settings.tone); } });
+// Select several messages, undo send, scheduling on this device, replies and
+// mentions lists, alert words, chat stats, blurred media (everyday.js).
+Everyday.init({
+  settings,
+  me: () => me,
+  active: () => active,
+  appVisible: () => appVisible(),
+  loadChat: (id) => loadChat(id),
+  findMessage: (id, mid) => findMessage(id, mid),
+  patchMessage: (id, mid, patch) => patchMessage(id, mid, patch),
+  deleteForMe: (id, mid) => deleteMessage(id, mid, false),
+  release: (id, mid) => releaseMessage(id, mid),
+  // Undo send: the text goes back into the box (and its reply with it).
+  putBack: (id, m) => {
+    if (active !== id || $("send-text").disabled || !m.text || draft.mode === "edit") return false;
+    const ta = $("send-text");
+    ta.value = ta.value.trim() ? ta.value.replace(/\s+$/, "") + "\n" + m.text : m.text;
+    if (m.reply && draft.mode !== "edit") restoreReply(id, m.reply);
+    composerChanged();
+    saveDraftSoon();
+    try { ta.focus(); ta.selectionStart = ta.selectionEnd = ta.value.length; } catch {}
+    return true;
+  },
+  forward: (id, list) => openForward(id, list),
+  chatTitle: (id) => chatTitle(id),
+  shortName: (n) => shortName(n),
+  previewText: (m) => previewText(m),
+  download: (blob, name) => download(blob, name),
+  openAt: (id, mid) => {
+    if (active !== id) { ensureChat(id); openChat(id); }
+    setTimeout(() => jumpTo(mid), 80);
+  },
+  announce: (t) => Quality.announce(t),
+  toast: (t) => toast(t),
+});
 // Shortcut help (?) lists the new keys too, before the last few general ones.
-Powerups.SHORTCUTS.splice(Math.max(0, Powerups.SHORTCUTS.length - 3), 0, ...Tools.SHORTCUTS, ...Quality.SHORTCUTS);
+Powerups.SHORTCUTS.splice(Math.max(0, Powerups.SHORTCUTS.length - 3), 0, ...Tools.SHORTCUTS, ...Quality.SHORTCUTS, ...Everyday.SHORTCUTS);
 $("backup-btn").onclick = downloadBackup;
 $("banner-backup-btn").onclick = downloadBackup;
 $("export-btn").onclick = exportChats;
@@ -4458,9 +4582,23 @@ $("poll-form").onsubmit = (e) => {
 
 // ---------- scheduled messages ----------
 
+// The home server sends scheduled messages even when this device is off.
+// When it isn't reachable (or you'd rather), this device can hold the message
+// and send it itself (everyday.js), as long as FreeMessenger stays open here.
+function paintScheduleNote() {
+  $("schedule-note").textContent = $("schedule-local").checked
+    ? "This browser sends it at that time, only if FreeMessenger is still open here. If it's closed then, the message waits under ⋯ → Waiting on this device for you to send or cancel."
+    : "The home server sends it at that time, even if your device is off.";
+}
+$("schedule-local").onchange = paintScheduleNote;
+
 function openSchedule() {
   if (!active) return;
-  if (!Relays.onPrimary()) return toast("Scheduling needs the home server, which isn't on right now.");
+  const primary = Relays.onPrimary();
+  $("schedule-local").checked = !primary;
+  $("schedule-local").disabled = !primary;
+  paintScheduleNote();
+  if (!primary) $("schedule-note").textContent = "The home server isn't on right now, so " + $("schedule-note").textContent.charAt(0).toLowerCase() + $("schedule-note").textContent.slice(1);
   const t = new Date(Date.now() + 3600e3);
   t.setSeconds(0, 0);
   const pad = (n) => String(n).padStart(2, "0");
@@ -4479,6 +4617,13 @@ $("schedule-form").onsubmit = (e) => {
   closeDialog($("schedule-dialog"));
   $("send-text").value = "";
   composerChanged();
+  if ($("schedule-local").checked) {
+    const m = newOutgoing(active, { text: text.slice(0, 8000), ts: at, status: "held", localAt: at });
+    clearDraft();
+    addMessage(active, m);
+    Everyday.hold(active, m);
+    return toast("Scheduled on this device for " + new Date(at).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" }) + ". Keep FreeMessenger open in this tab until then.");
+  }
   sendSpecial(active, { text: text.slice(0, 8000), at, ts: at });
   toast("Scheduled. It's sent at that time even if your device is off.");
 };
@@ -4487,8 +4632,9 @@ $("schedule-form").onsubmit = (e) => {
 
 let forwarding = null;
 
+// m: one message, or several (picked with ☑️ Select, everyday.js).
 function openForward(id, m) {
-  forwarding = { id, m };
+  forwarding = { id, list: Array.isArray(m) ? m : [m] };
   const list = $("forward-list");
   clear(list);
   const ids = Object.keys(chats).filter((x) => !(chats[x].left || chats[x].blocked))
@@ -4511,10 +4657,12 @@ $("forward-send").onclick = async () => {
   const targets = Array.from($("forward-list").querySelectorAll("input:checked")).map((b) => b.value);
   closeDialog($("forward-dialog"));
   if (!forwarding || !targets.length) return;
-  const m = forwarding.m;
-  for (const to of targets) {
+  // Forwarded copies never carry the reply you're writing in the open chat,
+  // and forwarding leaves that reply (and your typed text) in place.
+  const keep = { noReply: true, keepDraft: true };
+  for (const to of targets) for (const m of forwarding.list) {
     if (m.file && m.file.big && !(await files.get(m.file.fid))) {
-      const fm = newOutgoing(to, { text: m.text, fwd: true, file: Object.assign({}, m.file, { fid: uuid(), ready: false }) });
+      const fm = newOutgoing(to, { text: m.text, fwd: true, file: Object.assign({}, m.file, { fid: uuid(), ready: false }) }, keep);
       addMessage(to, fm);
       deliver(to, fm);
     } else if (m.file) {
@@ -4523,14 +4671,18 @@ $("forward-send").onclick = async () => {
       const f = new File([blob], m.file.name, { type: m.file.type });
       await sendFile(to, f, { caption: m.text, fwd: true, voice: m.file.voice, duration: m.file.duration, sticker: m.file.sticker });
     } else if (m.poll) {
-      sendSpecial(to, { poll: { q: m.poll.q, options: m.poll.options, multi: m.poll.multi, votes: {} }, fwd: true });
+      sendSpecial(to, { poll: { q: m.poll.q, options: m.poll.options, multi: m.poll.multi, votes: {} }, fwd: true }, keep);
     } else if (m.sticker) {
-      sendSpecial(to, { sticker: m.sticker, fwd: true });
+      sendSpecial(to, { sticker: m.sticker, fwd: true }, keep);
+    } else if (m.game) {
+      continue; // a game belongs to its chat's players
     } else {
-      sendSpecial(to, { text: m.text, preview: m.preview, fwd: true });
+      // Locations and contact cards used to arrive as empty messages.
+      sendSpecial(to, { text: m.text, preview: m.preview, loc: m.loc ? Object.assign({}, m.loc) : undefined, card: m.card ? { u: m.card.u } : undefined, fwd: true }, keep);
     }
   }
-  toast(targets.length === 1 ? "Forwarded." : `Forwarded to ${targets.length} chats.`);
+  const n = forwarding.list.length;
+  toast((n > 1 ? `Forwarded ${n} messages` : "Forwarded") + (targets.length === 1 ? "." : ` to ${targets.length} chats.`));
 };
 
 // ---------- starred messages ----------
@@ -4630,6 +4782,8 @@ function formatPlain(el, text) {
       node.textContent = t.slice(2, -2);
       node.title = "Tap to show";
       node.onclick = (e) => { e.stopPropagation(); node.classList.add("shown"); };
+    } else if (m.index > 0 && /[\w.+-]/.test(text[m.index - 1])) {
+      node = document.createTextNode(t); // the "@name" inside an email address isn't a mention
     } else {
       node = document.createElement("span");
       node.className = "mention" + (t.slice(1).toLowerCase() === me.username ? " me" : "");
@@ -4642,7 +4796,7 @@ function formatPlain(el, text) {
   if (last < text.length) el.appendChild(document.createTextNode(text.slice(last)));
 }
 
-// ---------- send effects (like iMessage) ----------
+// ---------- send effects ----------
 
 const EFFECTS = [["confetti", "🎊 Confetti"], ["fireworks", "🎆 Fireworks"], ["hearts", "💖 Hearts"], ["balloons", "🎈 Balloons"], ["lasers", "🔦 Lasers"], ["snow", "❄️ Snow"], ["shake", "📳 Shake"]];
 
@@ -5084,6 +5238,7 @@ function openPalette() {
     { label: "Download backup", icon: "💾", keywords: ["export", "account", "save"], run: downloadBackup },
     window.FreeCoreLauncher && { label: "Free apps", icon: "🧩", hint: "Switch to FreeMusic, FreeMaps, FreeVideo…", keywords: ["switcher", "suite", "freecore"], run: () => window.FreeCoreLauncher.open() },
     { label: "Mark all chats as read", icon: "✔️", run: markAllRead },
+    { label: "Waiting on this device" + (Everyday.heldCount() ? ` (${Everyday.heldCount()})` : ""), icon: "⏰", keywords: ["scheduled", "undo send", "later", "outbox"], run: () => Everyday.showHeld() },
     { label: "New folder", icon: "📁", keywords: ["filter", "tab", "category"], run: () => editFolder(null) },
     { label: "Show all chats", icon: "💬", keywords: ["filter"], run: setFilter("all") },
     { label: "Show unread chats", icon: "🔵", keywords: ["filter"], run: setFilter("unread") },
@@ -5096,7 +5251,10 @@ function openPalette() {
       { label: "Search in this chat", icon: "🔍", key: "Ctrl+F", run: () => { $("chat-search-bar").hidden = false; $("chat-search").focus(); } },
       { label: "Photos, files and links in this chat", icon: "🖼️", key: "Alt+G", keywords: ["media", "gallery", "shared", "voice", "videos"], run: () => openMedia(active) },
       { label: "Export this chat", icon: "📤", key: "Alt+E", keywords: ["save", "download", "html", "text", "backup"], run: () => Tools.exportChat(active) },
-      { label: "Jump to a date in this chat", icon: "📅", run: () => jumpToDate(active) });
+      { label: "Jump to a date in this chat", icon: "📅", run: () => jumpToDate(active) },
+      { label: "Select messages", icon: "☑️", key: "Alt+X", keywords: ["pick", "several", "multiple", "copy", "forward", "delete"], run: () => Everyday.startPicking(active) },
+      { label: "Mentions of you in this chat", icon: "@", key: "Alt+M", keywords: ["mention", "alert words", "tagged"], run: () => Everyday.showMentions(active) },
+      { label: "Chat stats", icon: "📊", key: "Alt+I", keywords: ["statistics", "count", "who"], run: () => Everyday.showStats(active) });
   }
   openPicker({
     title: "Go to…",
@@ -5335,8 +5493,8 @@ async function sendBigFile(id, file, extra = {}) {
     text: extra.caption || "",
     file: { fid, name: file.name || "file", type: file.type || "application/octet-stream", size: file.size, n: prep.big.chunks, big: prep.big, ready: inline },
   });
-  if (extra.fwd) m.fwd = true;
-  clearDraft();
+  if (extra.fwd) { m.fwd = true; delete m.reply; }
+  if (!extra.fwd) clearDraft();
   addMessage(id, m);
   // The message goes out right away; people can download while this uploads.
   deliver(id, m);

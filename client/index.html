@@ -433,7 +433,8 @@
       <h2>Schedule a message</h2>
       <label>Message<textarea id="schedule-text" rows="3" maxlength="8000"></textarea></label>
       <label>Send it at<input type="datetime-local" id="schedule-when"></label>
-      <p class="fine">The home server sends it at that time, even if your device is off.</p>
+      <label class="setting schedule-local-row"><span>Send it from this device instead (FreeMessenger must stay open in this tab at that time)</span><input type="checkbox" id="schedule-local"></label>
+      <p id="schedule-note" class="fine">The home server sends it at that time, even if your device is off.</p>
       <p id="schedule-error" class="error" role="alert"></p>
       <div class="row"><button type="button" id="schedule-cancel" class="ghost">Cancel</button><button type="submit" class="primary">Schedule</button></div>
     </form>

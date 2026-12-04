@@ -1098,3 +1098,72 @@ dialog.fm-tour-layer::backdrop { background: transparent; }
 :root[data-form="tv"] .empty-card { font-size: 17px; }
 :root[data-form="tv"] #messages .bubble:focus, :root[data-input="gamepad"] #messages .bubble:focus { outline: 4px solid var(--accent); outline-offset: 3px; }
 #contacts li.archive-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+/* Round five (everyday.js): selecting messages, undo send, message lists,
+   chat stats, blurred media */
+.select-bar { flex-wrap: wrap; gap: 6px; }
+.select-bar[hidden] { display: none; }
+.select-bar .pick-count { flex: 1 1 auto; font-weight: 600; color: var(--text); }
+.select-bar .ghost.small { padding: 6px 10px; min-height: 36px; }
+.select-bar button:disabled { opacity: .45; cursor: default; }
+body.picking #messages li[data-mid]:not(.system) { cursor: pointer; position: relative; }
+body.picking #messages li[data-mid]:not(.system) .bubble::before { content: ""; position: absolute; top: 6px; left: -26px; width: 18px; height: 18px; border-radius: 50%; border: 2px solid var(--muted); background: var(--panel); }
+body.picking #messages li.mine[data-mid] .bubble::before { left: auto; right: calc(100% + 8px); }
+body.picking #messages li.theirs[data-mid] { padding-left: 30px; }
+body.picking #messages li.picked .bubble::before { border-color: var(--accent); background: var(--accent) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M5 12l5 5 9-10' fill='none' stroke='white' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center/80% no-repeat; }
+body.picking #messages li.picked .bubble { box-shadow: 0 0 0 2px var(--accent); }
+body.picking #messages li[data-mid] .bubble { position: relative; }
+
+.undo-send { position: absolute; left: 50%; bottom: 96px; transform: translateX(-50%); z-index: 41; display: flex; align-items: center; gap: 10px; max-width: calc(100% - 32px); padding: 8px 8px 8px 16px; border-radius: 999px; background: var(--text); color: var(--panel); box-shadow: 0 4px 18px rgba(0, 0, 0, .25); font-size: 14px; }
+.undo-send[hidden] { display: none; }
+.undo-send .undo-text { white-space: nowrap; }
+.undo-send button { border-radius: 999px; padding: 6px 12px; font-weight: 700; font-size: 14px; min-height: 32px; }
+.undo-send .undo-btn { background: var(--accent); color: var(--accent-text); }
+.undo-send .undo-now { color: inherit; opacity: .85; }
+
+.msg-list { display: grid; gap: 2px; max-height: 52vh; overflow-y: auto; }
+.msg-list-row { display: block; width: 100%; text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--line); border-radius: 8px; }
+.msg-list-row:hover, .msg-list-row:focus-visible { background: var(--bg); }
+.msg-list-head small { color: var(--muted); }
+.msg-list-text { display: block; margin-top: 2px; overflow-wrap: anywhere; white-space: pre-wrap; max-height: 4.5em; overflow: hidden; }
+.fine.tight { margin: 0 0 8px; }
+.held-btns { display: flex; gap: 6px; flex: none; }
+
+.stats-facts { display: grid; grid-template-columns: auto 1fr; gap: 4px 14px; margin: 0; font-size: 14px; }
+.stats-facts dt { color: var(--muted); }
+.stats-facts dd { margin: 0; font-weight: 600; overflow-wrap: anywhere; }
+.stats-bars { display: grid; gap: 6px; }
+.stats-bar { display: grid; grid-template-columns: minmax(70px, 30%) 1fr auto; gap: 8px; align-items: center; font-size: 13px; }
+.stats-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.stats-track { height: 10px; border-radius: 5px; background: var(--bg); overflow: hidden; }
+.stats-fill { display: block; height: 100%; background: var(--accent); border-radius: 5px; }
+.stats-num { color: var(--muted); white-space: nowrap; }
+.stats-emoji { font-size: 20px; line-height: 1.6; margin: 4px 0 0; word-spacing: 4px; }
+
+.set-text { min-width: 0; flex: 0 1 46%; border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; background: var(--bg); color: var(--text); }
+.setting select#set-undo { flex: none; }
+.schedule-local-row { border-bottom: 0; }
+.schedule-local-row[hidden] { display: none; }
+
+/* Blur photos and videos until tapped */
+:root[data-blurmedia] #messages .bubble:not(.sticker-img):not(.media-shown) .file img,
+:root[data-blurmedia] #messages .bubble:not(.sticker-img):not(.media-shown) .file video { filter: blur(22px) saturate(.6); transform: scale(1.02); cursor: pointer; }
+:root[data-blurmedia] #messages .bubble:not(.sticker-img):not(.media-shown) .file { position: relative; overflow: hidden; }
+:root[data-blurmedia] #messages .bubble:not(.sticker-img):not(.media-shown) .file:has(img, video)::after { content: "Tap to show"; position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); padding: 4px 10px; border-radius: 999px; background: rgba(0, 0, 0, .55); color: #fff; font-size: 12px; pointer-events: none; }
+
+/* Phones: the selection bar wraps; TV: bigger targets */
+@media (max-width: 520px) {
+  .select-bar .pick-count { flex-basis: calc(100% - 56px); }
+  .select-bar .pick-close { order: -1; margin-left: auto; }
+  .select-bar .pick-count { order: -2; }
+  .undo-send { bottom: 92px; font-size: 13px; }
+}
+:root[data-form="tv"] .select-bar .ghost.small, :root[data-form="tv"] .undo-send button { font-size: 17px; padding: 10px 16px; min-height: 44px; }
+:root[data-form="tv"] .msg-list-row { font-size: 17px; padding: 12px 10px; }
+:root[data-form="tv"] .stats-facts, :root[data-form="tv"] .stats-bar { font-size: 17px; }
+:root[data-contrast="high"] .undo-send, :root[data-contrast="high"] .msg-list-row { border: 2px solid var(--text); }
+@media (forced-colors: active) {
+  body.picking #messages li.picked .bubble { outline: 3px solid Highlight; }
+  body.picking #messages li[data-mid]:not(.system) .bubble::before { forced-color-adjust: none; }
+  .stats-fill { background: Highlight; }
+}
