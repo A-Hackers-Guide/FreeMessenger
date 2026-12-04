@@ -43,15 +43,18 @@ function makeDialog(cls, title) {
   row.className = "row";
   d.appendChild(row);
   let finished = false;
+  const closers = [];
+  const done = () => { closers.splice(0).forEach((fn) => { try { fn(); } catch (e) {} }); };
   const close = () => {
     if (finished) return;
     finished = true;
     try { closeDialog(d); } catch (e) {}
     if (d.parentNode) d.parentNode.removeChild(d);
+    done();
   };
   d.addEventListener("cancel", (e) => { e.preventDefault(); close(); });
   // Closed some other way (Esc handlers elsewhere call dialog.close()): tidy up too.
-  d.addEventListener("close", () => { finished = true; if (d.parentNode) d.parentNode.removeChild(d); });
+  d.addEventListener("close", () => { finished = true; if (d.parentNode) d.parentNode.removeChild(d); done(); });
   d.addEventListener("click", (e) => e.stopPropagation());
   const button = (label, cls2, fn) => {
     const b = document.createElement("button");
@@ -67,7 +70,7 @@ function makeDialog(cls, title) {
     openDialog(d);
     setTimeout(() => { const f = d.querySelector("input, select, button.primary, button"); if (f) try { f.focus(); } catch (e) {} }, 30);
   };
-  return { d, body, row, button, close, show };
+  return { d, body, row, button, close, show, onClose: (fn) => closers.push(fn) };
 }
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
 
@@ -288,6 +291,11 @@ let galleryTab = "photo";
 export function openGallery(id, start) {
   const msgs = ctx.loadChat(id).filter((m) => !m.deleted && !m.system).reverse();
   const dlg = makeDialog("gallery-dialog", "🖼️ Shared in " + ctx.chatTitle(id));
+  // Each picture it shows holds the whole file in memory until it's let go:
+  // closing the gallery lets go of the ones the chat itself isn't showing.
+  const used = new Set();
+  const urlFor = (fid) => { used.add(fid); return ctx.blobUrl(fid); };
+  dlg.onClose(() => { if (ctx.unshow) ctx.unshow(Array.from(used)); });
   const tabs = el("div", "chat-filters gallery-tabs");
   tabs.setAttribute("role", "tablist");
   const search = el("input", "gallery-search");
@@ -354,7 +362,7 @@ export function openGallery(id, start) {
         b.type = "button";
         b.setAttribute("aria-label", (galleryTab === "video" ? "Video" : galleryTab === "sticker" ? "Sticker" : "Photo") + ", " + date + (m.mine ? ", from you" : ""));
         if (f.missing || !f.ready) { b.classList.add("missing"); b.textContent = f.missing ? "Not saved here" : "Arriving…"; }
-        else ctx.blobUrl(f.fid).then((url) => {
+        else urlFor(f.fid).then((url) => {
           if (!url) { b.classList.add("missing"); b.textContent = "Not saved here"; return; }
           const media = document.createElement(galleryTab === "video" ? "video" : "img");
           media.src = url;
@@ -377,7 +385,7 @@ export function openGallery(id, start) {
         a.controls = true;
         a.preload = "none";
         a.setAttribute("aria-label", "Play voice message from " + date);
-        ctx.blobUrl(f.fid).then((url) => { if (url) a.src = url; else a.remove(); });
+        urlFor(f.fid).then((url) => { if (url) a.src = url; else a.remove(); });
         row.appendChild(a);
       } else if (f.ready && !f.missing) {
         const s = el("button", "ghost small", "Save");
@@ -703,6 +711,8 @@ export function profileExtras(name) {
   box.appendChild(h2);
   if (media.length) {
     const grid = el("div", "media-grid profile-media");
+    // Let go of these pictures when the profile closes (see openGallery).
+    if (ctx.unshow) dlg.addEventListener("close", () => ctx.unshow(media.map((m) => m.file.fid)), { once: true });
     media.forEach((m) => {
       const b = el("button", "media-thumb");
       b.type = "button";

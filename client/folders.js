@@ -4,30 +4,32 @@
 
 import { store } from "./store.js";
 import { clear, openDialog, closeDialog } from "./compat.js";
+import { FOLDER_MAX, cleanFolders, toggleChat, forgetChat, renameChat, saveFolder, removeFolder } from "./logic.js";
 
-const MAX = 20;
-export const list = () => (store.get("folders", []) || []).filter((f) => f && f.id && f.name);
-const save = (all) => store.set("folders", all.slice(0, MAX));
+// The bookkeeping itself is in logic.js (tests/folders.test.mjs).
+const MAX = FOLDER_MAX;
+export const list = () => cleanFolders(store.get("folders", []));
+const save = (all) => store.set("folders", cleanFolders(all));
 export const get = (id) => list().filter((f) => f.id === id)[0] || null;
 export const has = (id, chat) => { const f = get(id); return !!f && (f.chats || []).indexOf(chat) !== -1; };
 
 export function toggle(id, chat) {
-  const all = list();
-  const f = all.filter((x) => x.id === id)[0];
-  if (!f) return false;
-  f.chats = f.chats || [];
-  const i = f.chats.indexOf(chat);
-  if (i === -1) f.chats.push(chat); else f.chats.splice(i, 1);
-  save(all);
-  return i === -1;
+  const r = toggleChat(list(), id, chat);
+  if (!r.found) return false;
+  save(r.folders);
+  return r.added;
 }
 
 // Forget a chat everywhere (deleted chats).
 export function forget(chat) {
-  const all = list();
-  let changed = false;
-  all.forEach((f) => { const i = (f.chats || []).indexOf(chat); if (i !== -1) { f.chats.splice(i, 1); changed = true; } });
-  if (changed) save(all);
+  const r = forgetChat(list(), chat);
+  if (r.changed) save(r.folders);
+}
+
+// A chat's id changed (the other person renamed their account).
+export function rename(from, to) {
+  const r = renameChat(list(), from, to);
+  if (r.changed) save(r.folders);
 }
 
 // The new/edit dialog: a name plus ticks next to every chat.
@@ -76,21 +78,17 @@ export function edit(folder, chats, done) {
   d.querySelector(".folder-cancel").onclick = () => finish(null);
   del.onclick = () => {
     if (!confirm("Delete the folder “" + folder.name + "”? The chats stay where they are.")) return;
-    save(list().filter((f) => f.id !== folder.id));
+    save(removeFolder(list(), folder.id));
     finish(null);
   };
   d.querySelector("form").onsubmit = (e) => {
     e.preventDefault();
-    const n = name.value.trim().slice(0, 30);
-    if (!n) { d.querySelector(".error").textContent = "Give the folder a name."; return; }
     const picked = Array.prototype.slice.call(box.querySelectorAll("input:checked")).map((b) => b.value);
-    const all = list();
-    let f = !isNew && all.filter((x) => x.id === folder.id)[0];
-    if (!f) { f = { id: "f" + Date.now().toString(36) + Math.floor(Math.random() * 1e4).toString(36) }; all.push(f); }
-    f.name = n;
-    f.chats = picked;
-    save(all);
-    finish(f);
+    const r = saveFolder(list(), { id: isNew ? null : folder.id, name: name.value, chats: picked },
+      () => "f" + Date.now().toString(36) + Math.floor(Math.random() * 1e4).toString(36));
+    if (r.error) { d.querySelector(".error").textContent = r.error; return; }
+    save(r.folders);
+    finish(r.folder);
   };
   openDialog(d);
   setTimeout(() => { try { name.focus(); } catch (e) {} }, 30);

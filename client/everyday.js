@@ -19,6 +19,7 @@
 
 import { store } from "./store.js";
 import { clear, openDialog, closeDialog, copyText } from "./compat.js";
+import * as L from "./logic.js";
 
 const $ = (id) => document.getElementById(id);
 let ctx = null;
@@ -107,29 +108,23 @@ export function showReplies(id, mid) {
   messageListDialog("💬 Replies", id, list, "No replies to this message yet.");
 }
 
-const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-
-function alertWords() {
-  return String(S().alertWords || "").split(",").map((w) => w.trim().toLowerCase()).filter((w) => w.length >= 2).slice(0, 40);
-}
+const alertWords = () => L.parseAlertWords(S().alertWords);
 let alertRe = null, alertSrc = null;
 // True when the text holds one of your alert words (whole words, any case).
 export function alertHit(text) {
   if (!text || !ctx) return false;
   const src = S().alertWords || "";
-  if (src !== alertSrc) {
-    alertSrc = src;
-    const words = alertWords();
-    alertRe = words.length ? new RegExp("(^|[^\\w])(" + words.map(esc).join("|") + ")(?![\\w])", "i") : null;
-  }
+  if (src !== alertSrc) { alertSrc = src; alertRe = L.alertRegex(src); }
   return !!alertRe && alertRe.test(text);
 }
 
+// The same rule as the highlighted @name in a message (logic.js): not inside
+// an email address, not the start of a longer name.
 let meRe = null, meFor = null;
 export function mentionsMe(m) {
   const me = ctx.me();
   if (!me || m.mine || m.system || m.deleted || !m.text) return false;
-  if (meFor !== me.username) { meFor = me.username; meRe = new RegExp("(^|[^a-z0-9_])@" + me.username + "(?![a-z0-9_])", "i"); }
+  if (meFor !== me.username) { meFor = me.username; meRe = L.mentionRegex(me.username); }
   return meRe.test(m.text) || alertHit(m.text);
 }
 
@@ -142,10 +137,8 @@ export function showMentions(id) {
 
 // ---------- chat stats ----------
 
-// Built from a string: browsers without Unicode property escapes just skip
-// the emoji counts instead of failing to load the app.
-let emojiRe = null;
-try { emojiRe = new RegExp("\\p{Extended_Pictographic}(?:\uFE0F|\u200D\\p{Extended_Pictographic})*", "gu"); } catch (e) { emojiRe = null; }
+// Emoji are counted as people see them (logic.js emojiList), flags and
+// keycaps too. Browsers without Unicode property escapes skip the counts.
 
 export function showStats(id) {
   const msgs = ctx.loadChat(id).filter((m) => !m.system && !m.deleted);
@@ -169,14 +162,16 @@ export function showStats(id) {
       else if (!m.file.sticker) filesN++;
     }
     if (m.text) {
-      links += (m.text.match(/\bhttps?:\/\/\S+/gi) || []).length;
+      links += L.countLinks(m.text);
       words += m.text.split(/\s+/).filter(Boolean).length;
-      if (emojiRe) (m.text.match(emojiRe) || []).forEach((e) => { emo[e] = (emo[e] || 0) + 1; });
+      L.emojiList(m.text).forEach((e) => { emo[e] = (emo[e] || 0) + 1; });
     }
     if (m.reactions) Object.keys(m.reactions).forEach((u) => { const e = m.reactions[u]; if (e) emo[e] = (emo[e] || 0) + 1; });
   });
-  const first = msgs[0].ts, last = msgs[msgs.length - 1].ts;
-  const spanDays = Math.max(1, Math.round((last - first) / 86400e3) + 1);
+  // Saved order isn't always time order (imported history, scheduled sends).
+  let first = msgs[0].ts, last = first;
+  msgs.forEach((m) => { if (m.ts < first) first = m.ts; if (m.ts > last) last = m.ts; });
+  const spanDays = L.daySpan(first, last);
   const busiest = Object.keys(days).sort((a, b) => days[b] - days[a])[0];
   const facts = el("dl", "stats-facts");
   const fact = (k, v) => { facts.appendChild(el("dt", "", k)); facts.appendChild(el("dd", "", v)); };
@@ -222,29 +217,50 @@ export function showStats(id) {
 // A held message is saved in the chat with status "held" and isn't sent until
 // it's released. "fm.held" lists them, so nothing has to scan every chat:
 //   { id, mid, at, local }   local: scheduled on this device (else undo send)
-// Releasing re-reads the message and flips it to "sending" first, so two open
-// tabs can't both send it.
+// Releasing re-reads the message and flips it to "sending" first. Two open
+// tabs used to be able to read "held" at the same moment and both send it:
+// now the release (and Undo) runs under a lock shared by the tabs (Web Locks,
+// where the browser has them; logic.js exclusive), held a moment longer so
+// the other tab sees the new state. The rules for when a message goes are in
+// logic.js heldAction (tests/held.test.mjs).
 
 const HELD = "held";
-const MISSED_AFTER = 10 * 60e3;
-const held = () => (store.get(HELD, []) || []).filter((x) => x && x.id && x.mid);
+const HOLD_LOCK_MS = 2000;
+const held = () => L.cleanHeld(store.get(HELD, []));
 const saveHeld = (l) => store.set(HELD, l.slice(-500));
-const dropHeld = (id, mid) => saveHeld(held().filter((x) => !(x.id === id && x.mid === mid)));
+const locks = () => (typeof navigator !== "undefined" && navigator.locks) || null;
+const lockName = (mid) => "fm-held-" + mid;
 
-export const undoSeconds = () => Math.max(0, Math.min(30, Number(S().undoSend) || 0));
+// Holds made in this tab. Only these go early when this tab closes (another
+// open tab's Undo time is left alone), and one that another tab's save of the
+// list dropped (both saved it at once) is put back instead of being stuck.
+const ownHolds = new Map(); // mid -> entry
+
+function dropHeld(id, mid) {
+  ownHolds.delete(mid);
+  saveHeld(L.withoutHeld(store.get(HELD, []), id, mid));
+}
+
+export const undoSeconds = () => L.undoSeconds(S());
 
 // Called by the app after it saved a held message.
 export function hold(id, m) {
-  const l = held().filter((x) => !(x.id === id && x.mid === m.mid));
-  l.push({ id, mid: m.mid, at: m.localAt || m.holdUntil, local: !!m.localAt });
+  const l = L.withHeld(store.get(HELD, []), id, m);
   saveHeld(l);
-  if (!m.localAt) paintUndo();
+  ownHolds.set(m.mid, l[l.length - 1]);
+  if (!m.localAt) {
+    paintUndo();
+    // The chip's countdown isn't read out every second; this is said once.
+    const secs = Math.max(1, Math.round((m.holdUntil - Date.now()) / 1000));
+    const keyName = /Mac|iPhone|iPad/.test(navigator.platform || "") ? "Command Z" : "Control Z";
+    ctx.announce("Sending in " + secs + " seconds. To take it back, use Undo, or " + keyName + " in the empty message box.");
+  }
   tick();
 }
 
 function release(x) {
   dropHeld(x.id, x.mid);
-  ctx.release(x.id, x.mid);
+  L.exclusive(locks(), lockName(x.mid), () => ctx.release(x.id, x.mid), HOLD_LOCK_MS);
   paintUndo();
 }
 
@@ -252,6 +268,13 @@ export function sendNow(id, mid) { release({ id, mid }); }
 
 // Takes a held message back: it was never sent, so it's just removed here.
 export function undo(id, mid) {
+  return L.exclusive(locks(), lockName(mid), () => undoNow(id, mid), 0).then((ran) => {
+    if (!ran) ctx.toast("Too late: it's already on its way.");
+    return ran;
+  });
+}
+
+function undoNow(id, mid) {
   const m = ctx.findMessage(id, mid);
   dropHeld(id, mid);
   paintUndo();
@@ -260,6 +283,22 @@ export function undo(id, mid) {
   if (ctx.putBack(id, m)) return ctx.toast("Not sent. Your message is back in the box.");
   if (!m.text) return ctx.toast("Not sent.");
   copyText(m.text).then(() => ctx.toast("Not sent. Its text is copied, so you can paste it."), () => ctx.toast("Not sent."));
+}
+
+function cancelHeld(id, mid) {
+  return L.exclusive(locks(), lockName(mid), () => {
+    const m = ctx.findMessage(id, mid);
+    dropHeld(id, mid);
+    if (!m || m.status !== "held") return ctx.toast("Too late: it's already on its way.");
+    ctx.deleteForMe(id, mid);
+    ctx.toast("Scheduled message cancelled. Nothing was sent.");
+  }, 0).then((ran) => { if (!ran) ctx.toast("Too late: it's already on its way."); });
+}
+
+// A chat changed its id (the other person renamed their account).
+export function renameChat(from, to) {
+  saveHeld(L.renameHeld(store.get(HELD, []), from, to));
+  ownHolds.forEach((x) => { if (x.id === from) x.id = to; });
 }
 
 export function heldLabel(m) {
@@ -275,7 +314,7 @@ export function heldMenu(id, m) {
   if (m.status !== "held" || !m.mine) return [];
   if (m.localAt) return [
     ["📤 Send now", () => sendNow(id, m.mid)],
-    ["🗑 Cancel this scheduled message", () => { dropHeld(id, m.mid); ctx.deleteForMe(id, m.mid); ctx.toast("Scheduled message cancelled. Nothing was sent."); }, "danger-text"],
+    ["🗑 Cancel this scheduled message", () => cancelHeld(id, m.mid), "danger-text"],
   ];
   return [["↩️ Undo send", () => undo(id, m.mid)], ["📤 Send now", () => sendNow(id, m.mid)]];
 }
@@ -284,15 +323,20 @@ let warnedMissed = {};
 function tick() {
   if (!ctx || !ctx.me()) return;
   const now = Date.now();
+  let list = held();
+  const lost = [];
+  ownHolds.forEach((x, mid) => { if (!list.some((y) => y.mid === mid)) lost.push(x); });
+  if (lost.length) { list = list.concat(lost); saveHeld(list); }
   let missed = 0;
-  held().forEach((x) => {
+  list.forEach((x) => {
     const m = ctx.findMessage(x.id, x.mid);
-    if (!m || m.status !== "held") { dropHeld(x.id, x.mid); return; }
-    if (!x.local) { if (now >= x.at) release(x); return; }
-    if (now < x.at) return;
-    if (now - x.at <= MISSED_AFTER && !m.missed) { release(x); return; }
-    if (!m.missed) ctx.patchMessage(x.id, x.mid, { missed: true });
-    if (!warnedMissed[x.mid]) { warnedMissed[x.mid] = true; missed++; }
+    const act = L.heldAction(x, m, now);
+    if (act === "drop") dropHeld(x.id, x.mid);
+    else if (act === "release") release(x);
+    else if (act === "missed") {
+      if (!m.missed) ctx.patchMessage(x.id, x.mid, { missed: true });
+      if (!warnedMissed[x.mid]) { warnedMissed[x.mid] = true; missed++; }
+    }
   });
   if (missed) ctx.toast(missed === 1
     ? "A message scheduled on this device wasn't sent because FreeMessenger was closed. Open ⋯ → Waiting on this device to send or cancel it."
@@ -300,9 +344,26 @@ function tick() {
   paintUndo();
 }
 
-// Leaving the page: messages waiting for their Undo time go now (they're
-// saved as "sending", so if the page closes first they go on the next visit).
+// Held messages saved in a chat but missing from the list (two tabs saved it
+// at once, or the page closed between saving the message and the list) went
+// nowhere and showed "Sending in a moment…" for ever. Once at start.
+function reconcile() {
+  if (!ctx || !ctx.me() || !ctx.chatIds) return;
+  const list = held();
+  let add = [];
+  ctx.chatIds().forEach((id) => { add = add.concat(L.missingHeld(list, id, ctx.loadChat(id))); });
+  if (add.length) saveHeld(list.concat(add));
+}
+
+// Leaving the page: this tab's messages waiting for their Undo time go now
+// (they're saved as "sending", so if the page closes first they go on the
+// next visit). No lock here: the page may be gone before a lock is granted.
 function flushShortHolds() {
+  held().filter((x) => !x.local && ownHolds.has(x.mid)).forEach((x) => { dropHeld(x.id, x.mid); ctx.release(x.id, x.mid); });
+}
+
+// "Send now" on the chip: every undo-send message waiting, from any tab.
+function sendShortNow() {
   held().filter((x) => !x.local).forEach(release);
 }
 
@@ -311,23 +372,38 @@ function paintUndo() {
   const chip = $("undo-send");
   if (!chip) return;
   const now = Date.now();
-  const short = held().filter((x) => !x.local).sort((a, b) => b.at - a.at);
+  const short = L.shortHolds(held());
   clearTimeout(undoTimer);
-  if (!short.length) { chip.hidden = true; return; }
-  const x = short[0];
-  const secs = Math.max(1, Math.ceil((x.at - now) / 1000));
-  chip.querySelector(".undo-text").textContent = (short.length > 1 ? short.length + " messages sending" : "Sending") + " in " + secs + " s";
+  if (!short.length) {
+    if (!chip.hidden && chip.contains(document.activeElement)) focusComposer();
+    chip.hidden = true;
+    return;
+  }
+  chip.querySelector(".undo-text").textContent = L.undoText(short.length, short[0].at - now);
   chip.hidden = false;
-  undoTimer = setTimeout(() => { tick(); paintUndo(); }, Math.min(1000, Math.max(100, x.at - now)));
+  // Counts down every second; the saved chats are only read again when one
+  // of the messages is due (that read was every second for the whole wait).
+  const due = Math.min.apply(null, short.map((x) => x.at));
+  undoTimer = setTimeout(() => { if (Date.now() >= due - 50) tick(); else paintUndo(); }, Math.min(1000, Math.max(100, due - now)));
+}
+
+function focusComposer() {
+  const t = $("send-text");
+  if (t && !t.disabled && t.getClientRects().length) try { t.focus({ preventScroll: true }); } catch (e) {}
 }
 
 function makeUndoChip() {
   if ($("undo-send")) return;
   const chip = el("div", "undo-send");
   chip.id = "undo-send";
-  chip.setAttribute("role", "status");
+  // A group, not a live region: a status role read the countdown out every
+  // second. hold() announces it once instead.
+  chip.setAttribute("role", "group");
+  chip.setAttribute("aria-label", "Message waiting to send");
   chip.hidden = true;
-  chip.appendChild(el("span", "undo-text", "Sending"));
+  const text = el("span", "undo-text", "Sending");
+  text.setAttribute("aria-live", "off");
+  chip.appendChild(text);
   const b = el("button", "undo-btn", "Undo");
   b.type = "button";
   b.title = "Undo send (Ctrl+Z in an empty message box)";
@@ -335,14 +411,14 @@ function makeUndoChip() {
   chip.appendChild(b);
   const now = el("button", "undo-now", "Send now");
   now.type = "button";
-  now.onclick = (e) => { e.stopPropagation(); flushShortHolds(); };
+  now.onclick = (e) => { e.stopPropagation(); sendShortNow(); };
   chip.appendChild(now);
   const convo = $("convo");
   (convo || document.body).appendChild(chip);
 }
 
 function undoNewest() {
-  const short = held().filter((x) => !x.local).sort((a, b) => b.at - a.at);
+  const short = L.shortHolds(held());
   if (!short.length) return false;
   undo(short[0].id, short[0].mid);
   return true;
@@ -362,7 +438,9 @@ export function showHeld() {
       const open = el("button", "media-row", ctx.chatTitle(x.id));
       open.type = "button";
       open.appendChild(document.createElement("br"));
-      open.appendChild(el("small", "", (ctx.previewText(m) || "").slice(0, 200)));
+      const preview = el("small", "", (ctx.previewText(m) || "").slice(0, 200));
+      preview.dir = "auto";
+      open.appendChild(preview);
       open.appendChild(el("small", "later-when", heldLabel(m)));
       open.onclick = () => { dlg.close(); ctx.openAt(x.id, x.mid); };
       const go = el("button", "ghost small", "Send now");
@@ -371,7 +449,7 @@ export function showHeld() {
       const del = el("button", "ghost small danger-text", "Cancel");
       del.type = "button";
       del.setAttribute("aria-label", "Cancel this message; it won't be sent");
-      del.onclick = () => { dropHeld(x.id, x.mid); ctx.deleteForMe(x.id, x.mid); paint(); };
+      del.onclick = () => { cancelHeld(x.id, x.mid).then(paint); };
       row.appendChild(open);
       const btns = el("span", "held-btns");
       btns.appendChild(go);
@@ -379,6 +457,11 @@ export function showHeld() {
       row.appendChild(btns);
       box.appendChild(row);
     });
+    // The row whose button was used is gone: keep focus inside the dialog.
+    if (dlg.d.open && !dlg.d.contains(document.activeElement)) {
+      const f = box.querySelector("button") || dlg.d.querySelector("button.primary");
+      if (f) try { f.focus(); } catch (e) {}
+    }
   };
   paint();
   dlg.body.appendChild(el("p", "fine", "Messages scheduled on this device are sent only while FreeMessenger is open in this browser. If it's closed at that time, they wait here for you to send or cancel."));
@@ -429,7 +512,7 @@ export function startPicking(id, mid) {
   if (!id) return;
   if (picking && picking.id !== id) stopPicking();
   if (!picking) picking = { id, mids: new Set() };
-  if (mid) picking.mids.add(mid);
+  if (mid) { picking.mids.add(mid); picking.last = mid; }
   document.querySelectorAll("#messages li[data-mid]:not(.system)").forEach((li) => {
     const b = li.querySelector(".bubble");
     if (b) b.setAttribute("aria-pressed", picking.mids.has(li.dataset.mid) ? "true" : "false");
@@ -443,7 +526,19 @@ export function startPicking(id, mid) {
 
 export function stopPicking() {
   if (!picking) return;
+  // Focus was on the bar that's about to hide (✕, Esc, an action): it went
+  // back to the page. Keep it on the last message picked, or the message box.
+  const bar = $("select-bar");
+  const inBar = bar && bar.contains(document.activeElement);
+  const lastMid = picking.last;
   picking = null;
+  if (inBar) setTimeout(() => {
+    const a = document.activeElement;
+    if (a && a !== document.body && !(bar.contains(a) && bar.hidden)) return; // something else took focus
+    const b = lastMid && document.querySelector(`#messages li[data-mid="${lastMid}"] .bubble[tabindex]`);
+    if (b) try { b.focus({ preventScroll: true }); } catch (e) {}
+    else focusComposer();
+  }, 0);
   document.querySelectorAll("#messages li.picked").forEach((li) => li.classList.remove("picked"));
   document.querySelectorAll("#messages .bubble[aria-pressed]").forEach((b) => b.removeAttribute("aria-pressed"));
   paintPick();
@@ -452,6 +547,7 @@ export function stopPicking() {
 function togglePick(mid) {
   if (!picking) return;
   if (picking.mids.has(mid)) picking.mids.delete(mid); else picking.mids.add(mid);
+  picking.last = mid;
   paintRow(mid);
   paintPick();
 }
@@ -664,5 +760,8 @@ export function init(c) {
   setInterval(tick, 5000);
   document.addEventListener("visibilitychange", () => { if (!document.hidden) tick(); });
   window.addEventListener("pagehide", flushShortHolds);
-  setTimeout(tick, 1500);
+  // Another tab changed the waiting list: redraw the Undo chip now rather
+  // than at the next tick.
+  window.addEventListener("storage", (e) => { if (e.key === "fm." + HELD) paintUndo(); });
+  setTimeout(() => { reconcile(); tick(); }, 1500);
 }

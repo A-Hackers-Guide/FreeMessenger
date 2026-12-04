@@ -120,12 +120,14 @@ h1 { margin: 0 0 6px; font-size: 26px; letter-spacing: -.02em; }
 .avatar { width: 42px; height: 42px; }
 #contacts .meta { flex: 1; min-width: 0; display: grid; }
 #contacts small { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* A very long name (no spaces) pushed the row, and the whole list, sideways. */
+#contacts .meta strong, #results .meta strong { min-width: 0; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .badge { background: var(--accent); color: #fff; font-size: 12px; font-weight: 700; min-width: 22px; height: 22px; border-radius: 11px; display: grid; place-items: center; padding: 0 6px; }
 
 /* ---------- conversation ---------- */
 .back { display: none; }
 .peer { flex: 1; display: grid; justify-items: start; min-width: 0; }
-.peer strong { font-size: 16px; }
+.peer strong { font-size: 16px; max-width: 100%; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 
 #messages { list-style: none; margin: 0; padding: 16px; overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 4px; }
 #messages li { max-width: 75%; max-width: min(75%, 560px); display: grid; }
@@ -165,7 +167,7 @@ dialog::backdrop { background: rgba(0, 0, 0, .45); }
 dialog h2 { margin: 0 0 8px; font-size: 18px; }
 dialog p { color: var(--muted); margin: 0 0 16px; }
 .code { font: 600 26px/1.3 ui-monospace, Menlo, monospace; letter-spacing: .08em; color: var(--text) !important; text-align: center; }
-#toast { position: fixed; left: 50%; bottom: 90px; transform: translateX(-50%); z-index: 30; background: #222; color: #fff; padding: 10px 16px; border-radius: 12px; font-size: 14px; max-width: calc(100vw - 32px); box-shadow: 0 8px 30px rgba(0, 0, 0, .25); }
+#toast { position: fixed; left: 50%; bottom: 90px; transform: translateX(-50%); z-index: 30; background: #222; color: #fff; padding: 10px 16px; border-radius: 12px; font-size: 14px; max-width: calc(100vw - 32px); box-shadow: 0 8px 30px rgba(0, 0, 0, .25); overflow-wrap: anywhere; }
 
 /* ---------- phones ---------- */
 @media (max-width: 720px) {
@@ -218,7 +220,7 @@ dialog.dialog-fallback { display: block; position: fixed; top: 50%; left: 50%; t
 
 /* ---------- messages ---------- */
 #messages .day { align-self: center; font-size: 12px; color: var(--muted); background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 2px 10px; margin: 10px 0 4px; max-width: none; }
-#messages .sender { font-size: 12px; font-weight: 600; color: var(--accent); padding: 0 8px 2px; }
+#messages .sender { font-size: 12px; font-weight: 600; color: var(--accent); padding: 0 8px 2px; overflow-wrap: anywhere; min-width: 0; }
 .bubble { cursor: default; }
 .mine .bubble, .theirs .bubble { cursor: pointer; }
 .bubble.deleted { font-style: italic; opacity: .7; }
@@ -1125,7 +1127,7 @@ body.picking #messages li[data-mid] .bubble { position: relative; }
 .msg-list-row { display: block; width: 100%; text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--line); border-radius: 8px; }
 .msg-list-row:hover, .msg-list-row:focus-visible { background: var(--bg); }
 .msg-list-head small { color: var(--muted); }
-.msg-list-text { display: block; margin-top: 2px; overflow-wrap: anywhere; white-space: pre-wrap; max-height: 4.5em; overflow: hidden; }
+.msg-list-text { display: block; margin-top: 2px; overflow-wrap: anywhere; white-space: pre-wrap; max-height: 4.5em; overflow: hidden; text-align: start; }
 .fine.tight { margin: 0 0 8px; }
 .held-btns { display: flex; gap: 6px; flex: none; }
 

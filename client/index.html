@@ -132,7 +132,7 @@
           </button>
           <span id="peer-avatar" class="avatar small-avatar" role="button" tabindex="0" aria-label="View profile"></span>
           <div class="peer">
-            <strong id="peer-name" role="button" tabindex="0"></strong>
+            <strong id="peer-name" role="button" tabindex="0" dir="auto"></strong>
             <span id="peer-status" class="peer-status" hidden></span>
             <span id="peer-typing" class="typing" hidden></span>
             <button id="safety-btn" class="link">Verify encryption</button>
@@ -153,7 +153,7 @@
           <div id="chat-menu" class="menu" hidden></div>
         </header>
         <div id="pinned-bar" class="subbar pinned" role="button" tabindex="0" hidden>
-          <span class="pin-icon">📌</span><span id="pinned-text" class="grow"></span>
+          <span class="pin-icon">📌</span><span id="pinned-text" class="grow" dir="auto"></span>
         </div>
         <div id="chat-search-bar" class="subbar" hidden>
           <input id="chat-search" dir="auto" type="search" placeholder="Search this chat" aria-label="Search this chat">
@@ -626,6 +626,6 @@
     </div>
   </div>
 
-  <div id="toast" role="status" hidden></div>
+  <div id="toast" role="status" dir="auto" hidden></div>
 </body>
 </html>

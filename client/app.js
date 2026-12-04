@@ -26,6 +26,7 @@ import * as Tools from "./chattools.js";
 import * as Stickers from "./stickers.js";
 import * as Quality from "./quality.js";
 import * as Everyday from "./everyday.js";
+import * as Logic from "./logic.js";
 
 window.FM_LOADED = true;
 
@@ -484,7 +485,7 @@ function receiveMessage(id, env, p) {
   clearTyping(id, env.from);
   // @you in a group, or one of your alert words anywhere (everyday.js):
   // notifies even when the chat is muted.
-  const mentioned = (isGroup(id) && m.text && new RegExp("(^|[^a-z0-9_])@" + me.username + "(?![a-z0-9_])", "i").test(m.text)) || Everyday.alertHit(m.text);
+  const mentioned = (isGroup(id) && Logic.mentions(m.text, me.username)) || Everyday.alertHit(m.text);
   const c = ensureChat(id);
   if (c.archived && !c.muted) c.archived = false;
   if (mentioned) c.mentioned = true;
@@ -712,12 +713,17 @@ function addMessage(id, m) {
       if (!stay) trimRows("start");
     } else if (m.mine) showLatest(false); // you sent something: go to the end to see it
     if (stay) Polish.noteIncoming();
-    if (!m.mine && !m.system && !document.hidden) Quality.announce(`${isGroup(id) && m.from ? shortName(m.from) : chatTitle(id)}: ${previewText(m) || ""}`);
-  } else if (!m.mine && !m.system && !document.hidden && !(c.muted || c.locked)) {
+    // Not read out while the app is locked (the lock screen hides messages).
+    if (!m.mine && !m.system && !document.hidden && shownUnlocked()) Quality.announce(`${isGroup(id) && m.from ? shortName(m.from) : chatTitle(id)}: ${previewText(m) || ""}`);
+  } else if (!m.mine && !m.system && !document.hidden && shownUnlocked() && !(c.muted || c.locked)) {
     Quality.announce(`New message from ${isGroup(id) && m.from ? shortName(m.from) + " in " + chatTitle(id) : chatTitle(id)}`);
   }
   updateTitle();
 }
+
+// A function, not the appVisible arrow further down: messages can arrive
+// while this file is still starting.
+function shownUnlocked() { return !$("app").hidden && $("lock").hidden; }
 
 const systemMessage = (id, text, ts) => addMessage(id, { mid: uuid(), system: true, mine: false, text, ts: ts || Date.now() });
 
@@ -741,17 +747,27 @@ function deleteMessage(id, mid, forEveryone) {
   const i = list.findIndex((x) => x.mid === mid);
   if (i === -1) return;
   const m = list[i];
-  if (m.file) files.remove(m.file.fid);
+  if (m.file) { files.remove(m.file.fid); releaseUrls([m.file.fid]); }
   if (forEveryone) {
     list[i] = { mid: m.mid, from: m.from, mine: m.mine, ts: m.ts, deleted: true, text: "", status: m.status };
   } else {
     list.splice(i, 1);
   }
   saveChat(id, list);
+  // The chat list showed this message (an undone send, a deleted last
+  // message): show what's last now instead.
+  const c = chats[id];
+  if (c && !forEveryone && i === list.length) {
+    const last = list[list.length - 1];
+    const who = !last || last.system ? "" : last.mine ? "You: " : isGroup(id) && last.from ? shortName(last.from) + ": " : "";
+    c.preview = last ? (last.system ? last.text : who + previewText(last)) : "";
+    saveChats();
+    renderChats();
+  }
   if (active === id) {
     const el = document.querySelector(`#messages [data-mid="${mid}"]`);
-    if (el && forEveryone) el.replaceWith(renderMessage(id, list[i]));
-    else if (el) el.remove();
+    if (el && forEveryone) swapRow(el, renderMessage(id, list[i]));
+    else if (el) swapRow(el, null);
   }
 }
 
@@ -775,8 +791,6 @@ function newOutgoing(id, fields, opts) {
   return m;
 }
 
-const LINK = /\bhttps?:\/\/[^\s<>"']+[^\s<>"'.,;:!?)\]]/i;
-
 let pendingSend = null; // { silent } or { effect } from the send button's menu
 
 function sendText(id, text, extra) {
@@ -799,13 +813,13 @@ function sendText(id, text, extra) {
 
 // Sends a saved outgoing text message (fresh, or released from a hold).
 function sendNow(id, m, fresh) {
-  const link = (m.text || "").match(LINK);
+  const link = Logic.firstLink(m.text);
   // A preview is fetched by the home server, once, and sent inside the
   // message, so the people receiving it never contact the site.
   if (link && Relays.onPrimary() && conn && conn.ready) {
     m.status = "sending";
     if (fresh) addMessage(id, m);
-    Promise.race([conn.op("preview", { url: link[0] }), sleep(5000).then(() => ({}))]).then((r) => {
+    Promise.race([conn.op("preview", { url: link }), sleep(5000).then(() => ({}))]).then((r) => {
       if (r && r.preview) {
         m.preview = cleanExtras({ preview: r.preview }).preview;
         patchMessage(id, m.mid, { preview: m.preview });
@@ -1075,16 +1089,11 @@ setInterval(sweepMutes, 30000);
 
 // ---------- rendering ----------
 
-const time = (ts) => new Date(ts).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-const dayKey = (ts) => new Date(ts).toDateString();
-function dayLabel(ts) {
-  const d = new Date(ts);
-  const today = new Date();
-  const yesterday = new Date(Date.now() - 86400e3);
-  if (d.toDateString() === today.toDateString()) return "Today";
-  if (d.toDateString() === yesterday.toDateString()) return "Yesterday";
-  return d.toLocaleDateString([], { weekday: "long", month: "long", day: "numeric", year: d.getFullYear() === today.getFullYear() ? undefined : "numeric" });
-}
+const time = Logic.timeLabel;
+const dayKey = Logic.dayKey;
+// "Yesterday" is the calendar day before (it was "24 hours ago", which named
+// the wrong day just after the clocks changed).
+const dayLabel = (ts) => Logic.dayLabel(ts);
 
 let showArchived = false;
 let showLocked = false;
@@ -1253,18 +1262,15 @@ function fillAvatar(el, id) {
 // Links in messages open in a new tab; everything else is plain text.
 // People with the web viewer also get a button to open them there.
 function linkify(el, text) {
-  const re = /\b(https?:\/\/[^\s<>"']+[^\s<>"'.,;:!?)\]])/gi;
   let last = 0;
-  let match;
-  while ((match = re.exec(text))) {
-    if (match.index > last) el.appendChild(document.createTextNode(text.slice(last, match.index)));
+  for (const { start, end, url } of Logic.findLinks(text)) {
+    if (start > last) el.appendChild(document.createTextNode(text.slice(last, start)));
     const a = document.createElement("a");
-    a.href = match[1];
-    a.textContent = match[1];
+    a.href = url;
+    a.textContent = url;
     a.target = "_blank";
     a.rel = "noopener noreferrer nofollow";
-    if (isOwnMessageLink(match[1])) {
-      const url = match[1];
+    if (isOwnMessageLink(url)) {
       a.onclick = (e) => { e.preventDefault(); e.stopPropagation(); openMessageLink(url.slice(url.indexOf("#"))); };
     }
     el.appendChild(a);
@@ -1273,28 +1279,17 @@ function linkify(el, text) {
       v.className = "view-link";
       v.textContent = "View";
       v.title = "Open in the web viewer";
-      const url = match[1];
       v.onclick = (e) => { e.stopPropagation(); Browser.open(url); };
       el.appendChild(v);
     }
-    last = match.index + match[1].length;
+    last = end;
   }
   if (last < text.length) el.appendChild(document.createTextNode(text.slice(last)));
 }
 
-// Built at run time: browsers older than 2020 can't read these patterns, and
-// a pattern written in the code would stop the whole app from loading there.
-let emojiRe = null;
-function emojiOnly(text) {
-  // Up to a handful of emoji, counted as you see them (👨‍👩‍👧‍👦 is one, not eleven).
-  if (text.length > 80 || Quality.graphemes(text.replace(/\s+/g, "")) > 8) return false;
-  try {
-    emojiRe ||= [new RegExp("^(?:\\p{Extended_Pictographic}|\\p{Emoji_Component}|\\u200d|\\ufe0f|\\s)+$", "u"), new RegExp("\\p{Extended_Pictographic}", "u")];
-    return emojiRe[0].test(text) && emojiRe[1].test(text);
-  } catch {
-    return false;
-  }
-}
+// Up to 8 emoji, counted as you see them (👨‍👩‍👧‍👦 is one, not eleven). Flags
+// (🇯🇵) and keycaps (1️⃣) count now; digits next to an emoji ("2 🍕") don't.
+const emojiOnly = Logic.emojiOnly;
 
 const blobUrls = new Map();
 async function blobUrl(fid) {
@@ -1326,6 +1321,12 @@ function renderFile(id, m, bubble) {
       setTimeout(() => {
         files.remove(f.fid);
         blobUrls.delete(f.fid);
+        // Its address was dropped but never let go, so the photo stayed in
+        // memory. A drawn picture doesn't need it any more once it's loaded.
+        const img = $("viewer-img");
+        const revoke = () => { try { URL.revokeObjectURL(url); } catch {} };
+        if (img.src !== url || img.complete) revoke();
+        else { img.addEventListener("load", revoke, { once: true }); img.addEventListener("error", revoke, { once: true }); }
         patchMessage(id, m.mid, { viewed: true });
       }, 500);
     };
@@ -1844,7 +1845,29 @@ $("messages").addEventListener("scroll", () => {
 
 function rerenderMessage(id, m) {
   const el = document.querySelector(`#messages [data-mid="${m.mid}"]`);
-  if (el) el.replaceWith(renderMessage(id, m));
+  if (el) swapRow(el, renderMessage(id, m));
+}
+
+// Replaces (or removes, with next null) a drawn message. The old row's lazy
+// media jobs are let go (the observer kept detached rows alive until the
+// chat was left), and keyboard focus stays on the message, or moves to a
+// neighbour, instead of falling back to the page when a receipt or a
+// reaction redraws the message you're on.
+function swapRow(el, next) {
+  const a = document.activeElement;
+  const hadFocus = a && a !== document.body && el.contains(a);
+  const onBubble = hadFocus && a.classList.contains("bubble");
+  const near = !next && hadFocus && (el.nextElementSibling || el.previousElementSibling);
+  Quality.dropLazy(el);
+  if (next) el.replaceWith(next); else el.remove();
+  if (!hadFocus) return;
+  let to = next && onBubble ? next.querySelector(".bubble[tabindex]") : null;
+  if (!to && near) {
+    for (let r = near; r && !to; r = r.nextElementSibling) to = r.querySelector && r.querySelector(".bubble[tabindex]");
+    for (let r = near; r && !to; r = r.previousElementSibling) to = r.querySelector && r.querySelector(".bubble[tabindex]");
+  }
+  if (!to && next) to = next.querySelector(".bubble[tabindex]");
+  if (to) try { to.focus({ preventScroll: true }); } catch {}
 }
 
 function updateProgress(id, fid) {
@@ -1858,7 +1881,7 @@ function showSendProgress(mid, p) {
   if (el) el.textContent = ` · Sending ${Math.round(p * 100)}%`;
 }
 
-function jumpTo(mid) {
+function jumpTo(mid, focus) {
   let el = document.querySelector(`#messages [data-mid="${mid}"]`);
   if (!el && active) {
     // Not drawn right now: draw the part of the chat around it.
@@ -1871,6 +1894,8 @@ function jumpTo(mid) {
   }
   if (!el) return toast("That message isn't saved here anymore.");
   el.scrollIntoView({ block: "center" });
+  const b = focus && el.querySelector(".bubble[tabindex]");
+  if (b) try { b.focus({ preventScroll: true }); } catch {}
   el.classList.add("flash");
   setTimeout(() => el.classList.remove("flash"), 1600);
 }
@@ -1989,27 +2014,22 @@ function openChat(id, opts = {}) {
     if (!history[i].mine && !history[i].system) { n++; firstUnread = history[i].mid; firstUnreadAt = i; }
   }
   // Which stretch of the chat to draw (see renderWindow).
-  let from = Math.max(0, history.length - WINDOW);
-  let to = history.length;
+  // Lots unread: start a little above the first one; newer ones load as you
+  // read down (logic.js chooseWindow, tested in tests/window.test.mjs).
   const at = (mid) => (mid ? history.findIndex((m) => m.mid === mid) : -1);
+  let keep = null;
   if (keepFirst) {
     let a = at(keepFirst.dataset.mid);
     if (a === -1) { const ts = Number(keepFirst.dataset.ts); a = history.findIndex((m) => m.ts >= ts); }
-    const b = keepLast ? at(keepLast.dataset.mid) : -1;
-    if (a !== -1) { from = a; to = b !== -1 && b >= a ? b + 1 : history.length; }
-  } else if (opts.highlight && at(opts.highlight) !== -1 && at(opts.highlight) < from) {
-    const i = at(opts.highlight);
-    from = Math.max(0, i - PAGE / 2);
-    to = Math.min(history.length, i + PAGE / 2);
-  } else if (firstUnread && unreadBefore > 2 && firstUnreadAt < from + 10) {
-    // Lots unread: start a little above the first one; newer ones load as you read down.
-    from = Math.max(0, firstUnreadAt - 20);
-    to = Math.min(history.length, Math.max(from + WINDOW, firstUnreadAt + 40));
-  } else if (resumeMid && at(resumeMid) !== -1 && at(resumeMid) < from + 5) {
-    const i = at(resumeMid);
-    from = Math.max(0, i - 20);
-    to = Math.min(history.length, Math.max(from + WINDOW, i + PAGE));
+    keep = [a, keepLast ? at(keepLast.dataset.mid) : -1];
   }
+  const [from, to] = Logic.chooseWindow(history.length, {
+    keep,
+    highlight: keep ? -1 : at(opts.highlight),
+    firstUnread: firstUnread ? firstUnreadAt : -1,
+    unread: unreadBefore,
+    resume: at(resumeMid),
+  }, WINDOW, PAGE);
   renderWindow(id, history, from, to);
   const resumeEl = resumeMid && list.querySelector(`li[data-mid="${resumeMid}"]`);
   Polish.resetUnseen();
@@ -2382,30 +2402,8 @@ function sendFiles(list) {
 
 // Search filters, typed or from the chips under the search box:
 // has:photo|video|file|voice|link  from:me|from:<username>  before:/after:YYYY-MM-DD
-const SEARCH_KINDS = {
-  photo: (m) => !!m.file && /^image\//.test(m.file.type || "") && !m.file.sticker,
-  video: (m) => !!m.file && /^video\//.test(m.file.type || "") && !m.file.voice,
-  file: (m) => !!m.file && !m.file.sticker && !m.file.voice && !/^(image|video)\//.test(m.file.type || ""),
-  voice: (m) => !!m.file && !!m.file.voice,
-  link: (m) => /\bhttps?:\/\//i.test(m.text || ""),
-};
-function parseSearch(raw) {
-  const f = { text: "", has: null, from: null, before: 0, after: 0, filtered: false };
-  const day = (s, end) => { const p = s.split("-").map(Number); if (p.length !== 3 || !p[0]) return 0; return new Date(p[0], p[1] - 1, p[2] + (end ? 1 : 0)).getTime(); };
-  const ALIAS = { image: "photo", img: "photo", picture: "photo", pic: "photo", pics: "photo", audio: "voice", doc: "file", document: "file", url: "link" };
-  f.text = raw.replace(/(^|\s)(has|from|before|after|on):(\S+)/g, (all, sp, key, val) => {
-    const kind = ALIAS[val] || ALIAS[val.replace(/s$/, "")] || val.replace(/s$/, "");
-    if (key === "has" && SEARCH_KINDS[kind]) f.has = kind;
-    else if (key === "on" && day(val, false)) { f.after = day(val, false); f.before = day(val, true); }
-    else if (key === "from") f.from = val.replace(/^@/, "");
-    else if (key === "before") f.before = day(val, false);
-    else if (key === "after") f.after = day(val, true);
-    else return all;
-    f.filtered = true;
-    return sp;
-  }).trim();
-  return f;
-}
+// (logic.js reads them; tests/search.test.mjs checks them).
+const parseSearch = Logic.parseSearch;
 const fileLabel = (m) => !m.file ? "" : m.file.voice ? "🎤 Voice message" : /^image\//.test(m.file.type || "") ? "📷 Photo" : /^video\//.test(m.file.type || "") ? "🎥 Video" : "📎 " + (m.file.name || "File");
 
 function runSearch() {
@@ -2428,16 +2426,14 @@ function runSearch() {
       count++;
     }
   }
+  // Stops reading chats once 60 results are shown (it used to read every
+  // saved chat on each key press, however many results there already were).
   for (const id of Object.keys(chats)) {
-    for (const m of loadChat(id).slice().reverse()) {
-      if (count >= 60) break;
-      if (m.deleted || m.system) continue;
-      if (q && (!m.text || m.text.toLowerCase().indexOf(q) === -1)) continue;
-      if (!q && !m.text && !m.file) continue;
-      if (f.has && !SEARCH_KINDS[f.has](m)) continue;
-      if (f.from && (m.mine ? "me" : m.from || id) !== f.from && !(m.mine && me && f.from === me.username)) continue;
-      if ((f.before && m.ts >= f.before) || (f.after && m.ts < f.after)) continue;
-      if (m.file && (m.file.once || m.file.sticker) && !q) continue;
+    if (count >= 60) break;
+    const list = loadChat(id);
+    for (let i = list.length - 1; i >= 0 && count < 60; i--) {
+      const m = list[i];
+      if (!Logic.matchesSearch(m, f, id, me && me.username)) continue;
       const li = chatRow(id, (m.mine ? "You: " : "") + (m.text ? Quality.snippet(m.text, q) : fileLabel(m)));
       li.dataset.id = id;
       li.dataset.mid = m.mid;
@@ -2483,10 +2479,7 @@ function markHit(li) {
 function runChatSearch() {
   const q = $("chat-search").value.trim().toLowerCase();
   chatSearchQ = q;
-  chatHits = [];
-  if (q && active) {
-    for (const m of loadChat(active)) if (!m.deleted && !m.system && m.text && m.text.toLowerCase().indexOf(q) !== -1) chatHits.push(m.mid);
-  }
+  chatHits = q && active ? Logic.chatHits(loadChat(active), q) : [];
   chatHit = chatHits.length - 1;
   paintChatHits();
   showChatHit();
@@ -3535,6 +3528,12 @@ async function handleRenamed(from, p) {
     saveChat(from, loadChat(old).map((m) => (m.from === old ? Object.assign(m, { from }) : m)));
     store.remove("chat." + old);
     if (active === old) active = from;
+    // Folders, messages waiting to send and the reading place followed the
+    // chat's old name, so they lost it (a held message then never went).
+    Folders.rename(old, from);
+    Everyday.renameChat(old, from);
+    const pos = store.get("readPos", {}) || {};
+    if (pos[old]) { pos[from] = pos[old]; delete pos[old]; store.set("readPos", pos); }
   }
   if (peers[old]) { peers[from] = peers[old]; delete peers[old]; savePeers(); }
   for (const id of Object.keys(chats)) {
@@ -4199,6 +4198,9 @@ Tools.init({
   previewText: (m) => previewText(m),
   blobUrl: (fid) => blobUrl(fid),
   forget: (fids) => fids.forEach((fid) => { const u = blobUrls.get(fid); if (u) { blobUrls.delete(fid); try { URL.revokeObjectURL(u); } catch {} } }),
+  // Pictures a dialog (gallery, profile) drew: let go of the ones the open
+  // chat isn't showing (they used to stay in memory for the whole visit).
+  unshow: (fids) => releaseUrls(fids.filter((fid) => !shownFids.has(fid))),
   saveFile: (f) => saveFile(f),
   download: (blob, name) => download(blob, name),
   toast: (t) => toast(t),
@@ -4207,7 +4209,7 @@ Tools.init({
   reopen: (id) => openChat(id),
   openAt: (id, mid) => {
     if (active !== id) { ensureChat(id); openChat(id); }
-    setTimeout(() => jumpTo(mid), 80);
+    setTimeout(() => jumpTo(mid, true), 80); // from a dialog: focus goes to the message
   },
   openMenu: (id, mid, e) => { if (active === id) openMessageMenu(id, mid, e); },
   react: (id, mid, emoji) => react(id, mid, emoji),
@@ -4284,6 +4286,7 @@ Everyday.init({
   me: () => me,
   active: () => active,
   appVisible: () => appVisible(),
+  chatIds: () => Object.keys(chats),
   loadChat: (id) => loadChat(id),
   findMessage: (id, mid) => findMessage(id, mid),
   patchMessage: (id, mid, patch) => patchMessage(id, mid, patch),
@@ -4307,7 +4310,7 @@ Everyday.init({
   download: (blob, name) => download(blob, name),
   openAt: (id, mid) => {
     if (active !== id) { ensureChat(id); openChat(id); }
-    setTimeout(() => jumpTo(mid), 80);
+    setTimeout(() => jumpTo(mid, true), 80); // from a dialog: focus goes to the message
   },
   announce: (t) => Quality.announce(t),
   toast: (t) => toast(t),
@@ -4721,79 +4724,34 @@ function showStarred() {
 
 // ---------- text formatting: **bold** _italic_ ~strike~ `code` ```block``` ||spoiler|| @mention ----------
 
-let fmtRe = null;
-// Lines starting with "> " become a quote block; the rest is formatted inline.
+// The marks are read by logic.js (parseFormatted, tested in tests/); this
+// draws what it found. Lines starting with "> " become a quote block.
 function formatText(el, text) {
-  if (!/(^|\n)> \S/.test(text)) return formatInline(el, text);
-  const lines = text.split("\n");
-  for (let i = 0; i < lines.length;) {
-    const quote = /^> /.test(lines[i]);
-    let j = i;
-    while (j < lines.length && /^> /.test(lines[j]) === quote) j++;
-    const chunk = lines.slice(i, j);
-    if (quote) {
-      const q = document.createElement("blockquote");
-      formatInline(q, chunk.map((l) => l.slice(2)).join("\n"));
-      el.appendChild(q);
-    } else {
-      formatInline(el, chunk.join("\n"));
-    }
-    i = j;
-  }
+  drawFormatted(el, Logic.parseFormatted(text));
 }
 
-function formatInline(el, text) {
-  // Links first, so formatting marks inside addresses are left alone.
-  const linkRe = /\bhttps?:\/\/[^\s<>"']+[^\s<>"'.,;:!?)\]]/gi;
-  let last = 0;
-  let m;
-  while ((m = linkRe.exec(text))) {
-    if (m.index > last) formatPlain(el, text.slice(last, m.index));
-    linkify(el, m[0]);
-    last = m.index + m[0].length;
-  }
-  if (last < text.length) formatPlain(el, text.slice(last));
-}
-
-function formatPlain(el, text) {
-  if (!fmtRe) {
-    try {
-      fmtRe = new RegExp("(```[\\s\\S]+?```|`[^`\\n]+`|\\*\\*[^*\\n]+?\\*\\*|(?<![\\w*])\\*[^*\\n]+?\\*(?![\\w*])|(?<![\\w])_[^_\\n]+?_(?![\\w])|~[^~\\n]+?~|\\|\\|[^|\\n]+?\\|\\||@[a-z0-9_]{3,20})", "gi");
-    } catch {
-      // Older browsers: no look-behind, so only the unambiguous marks.
-      fmtRe = /(```[\s\S]+?```|`[^`\n]+`|\*\*[^*\n]+?\*\*|~[^~\n]+?~|\|\|[^|\n]+?\|\||@[a-z0-9_]{3,20})/gi;
-    }
-  }
-  fmtRe.lastIndex = 0;
-  let last = 0;
-  let m;
-  while ((m = fmtRe.exec(text))) {
-    if (m.index > last) el.appendChild(document.createTextNode(text.slice(last, m.index)));
-    const t = m[0];
+function drawFormatted(el, nodes) {
+  for (const n of nodes) {
     let node;
-    if (t.startsWith("```")) { node = document.createElement("pre"); node.textContent = t.slice(3, -3).replace(/^\n/, ""); }
-    else if (t[0] === "`") { node = document.createElement("code"); node.textContent = t.slice(1, -1); }
-    else if (t.startsWith("**")) { node = document.createElement("strong"); formatPlain(node, t.slice(2, -2)); fmtRe.lastIndex = m.index + t.length; }
-    else if (t[0] === "*" || t[0] === "_") { node = document.createElement("em"); node.textContent = t.slice(1, -1); }
-    else if (t[0] === "~") { node = document.createElement("s"); node.textContent = t.slice(1, -1); }
-    else if (t.startsWith("||")) {
+    if (n.t === "text") node = document.createTextNode(n.v);
+    else if (n.t === "link") { linkify(el, n.v); continue; }
+    else if (n.t === "quote") { node = document.createElement("blockquote"); drawFormatted(node, n.kids); }
+    else if (n.t === "strong") { node = document.createElement("strong"); drawFormatted(node, n.kids); }
+    else if (n.t === "pre" || n.t === "code" || n.t === "em" || n.t === "s") { node = document.createElement(n.t); node.textContent = n.v; }
+    else if (n.t === "spoiler") {
+      const sp = document.createElement("span");
+      sp.className = "spoiler";
+      sp.textContent = n.v;
+      sp.title = "Tap to show";
+      sp.onclick = (e) => { e.stopPropagation(); sp.classList.add("shown"); };
+      node = sp;
+    } else if (n.t === "mention") {
       node = document.createElement("span");
-      node.className = "spoiler";
-      node.textContent = t.slice(2, -2);
-      node.title = "Tap to show";
-      node.onclick = (e) => { e.stopPropagation(); node.classList.add("shown"); };
-    } else if (m.index > 0 && /[\w.+-]/.test(text[m.index - 1])) {
-      node = document.createTextNode(t); // the "@name" inside an email address isn't a mention
-    } else {
-      node = document.createElement("span");
-      node.className = "mention" + (t.slice(1).toLowerCase() === me.username ? " me" : "");
-      node.textContent = t;
-    }
+      node.className = "mention" + (n.name === me.username ? " me" : "");
+      node.textContent = n.v;
+    } else continue;
     el.appendChild(node);
-    last = m.index + t.length;
-    fmtRe.lastIndex = last;
   }
-  if (last < text.length) el.appendChild(document.createTextNode(text.slice(last)));
 }
 
 // ---------- send effects ----------

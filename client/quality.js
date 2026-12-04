@@ -262,7 +262,10 @@ function paint(state, retrying) {
     b.querySelector(".net-text").textContent = text;
     b.querySelector(".net-retry").hidden = state !== "trouble" || !!retrying;
   }
-  if (state === "offline" || state === "trouble") countTimer = setInterval(() => { if (shown === state && !retrying) paint(state); }, 15000);
+  // "Trying to reconnect…" used to stay for good (and the Try now button
+  // hidden) when that try failed, since nothing else repaints while still
+  // offline: it goes back to the normal text and button after a while.
+  if (state === "offline" || state === "trouble") countTimer = setInterval(() => { if (shown === state) paint(state); }, retrying ? 10000 : 15000);
 }
 
 function goingDown() {
@@ -278,7 +281,14 @@ function goingDown() {
 }
 
 // Something changed what's waiting to send: update the count on the banner.
-export function refreshNet() { if (shown === "offline" || shown === "trouble") paint(shown); }
+// Once for a burst: every message that fails to send asks, and counting reads
+// every saved chat (after reconnecting with many waiting, that was once per
+// message).
+let refreshTimer = null;
+export function refreshNet() {
+  if (refreshTimer) return;
+  refreshTimer = setTimeout(() => { refreshTimer = null; if (shown === "offline" || shown === "trouble") paint(shown); }, 400);
+}
 
 export function net(on) {
   netOn = !!on;
