@@ -74,18 +74,103 @@ Behaviour:
 | FreeMusic listen along (synced) | phase 3: same channel as watch together |
 | FreeMaps live location | phase 3: our own location sharing, or ephemeral `fc-loc` updates; opt-in, per chat, time-limited |
 
-### Ephemeral sync (phase 3)
+### Ephemeral sync: watch together / listen along (phase 3, `fc-sync`)
 
-Same transport as the VR Loft's `{ kind: "loft" }` messages: ephemeral
-(`sendPayload(to, payload, true)`), never stored, to the active chat only.
+The FreeCore half is built: `startSync` / `joinSync` / `syncMedia` /
+`validateSync` in `FreeCore/core/messenger.js`, used by FreeVideo
+(`livesync.js`) and FreeMusic (`listenalong.js`); the rules are in
+`FreeCore/core/README.md`, "Messenger integration", section 5. This replaces the
+earlier sketch that relayed FreeVideo `peerMessage`s: the relayed object is now
+the sync message below, for both apps.
 
-- Payload: `{ kind: "fc-sync", app: "video" | "music", sid, m }` where `m` is one
-  FreeVideo `peerMessage` (`hello/open/state/ping/pong`); re-check it with the same
-  rules on arrival (FreeVideo/safe.js), drop anything else.
-- Relay between the chat and the app tab over `BroadcastChannel("fc-sync")`, only
-  while the user has started (or accepted) that session in this chat and the app tab
-  has announced the same `sid`. Rate-limit (≤ 30 messages/s), stop on chat close,
-  tab close or 30 s of silence.
+**What the messenger does, exactly:**
+
+1. **Recognise a live card.** A card (`validateCard`) with `app` `"video"` or
+   `"music"` and `data.sync` matching `/^[A-Za-z0-9_-]{16,32}$/` starts a live
+   session `sid = data.sync`. (FreeVideo: `kind: "watch"`, route
+   `#/watch/<source>/<id>?t=<pos>&sync=<sid>`; FreeMusic: `kind: "listen"`, route
+   `#/album/<id>?sync=<sid>&track=<n>` or `#/radio/station/<uuid>?sync=<sid>`;
+   both `data.live: true`.) The route already carries the same `sid`, so old
+   builds still open the app, which asks the user to Join and then reports
+   "waiting" because nothing relays.
+2. **Bind it to the chat, only on a user action.** Keep bindings in memory (or
+   `sessionStorage`), never in `fm.*` storage, backups or the server; forget them
+   after 12 h.
+   - **Host:** when the user sends such a card in chat C (they tapped Send, as
+     for every card), bind `{ sid, app, chat: C, role: "host" }`.
+   - **Guest:** on a received live card show **Join** (label: "Watch together" /
+     "Listen along") next to **Open in FreeX**. Tapping it asks first:
+     *"Watch together with ‹chat name›? While this chat is open, FreeMessenger passes
+     play, pause, seeking and speed between your FreeVideo and theirs. Nothing else
+     is shared."* [Cancel] [Join]. On Join, bind `{ sid, app, chat: C, role:
+     "guest", hostMember: <the card's sender> }` and open `<registry path for app>
+     + route` (built here, as for Open in FreeX). The app shows its own Join too:
+     nothing is joined until the user taps it there. **Open in FreeX** on its own
+     does not bind. No Join on forwarded cards (the forwarder isn't the host).
+3. **Local channel.** Listen on `new BroadcastChannel("fc-sync")`. From the app
+   tab come `{ v: 1, type: "hello" | "join" | "state" | "leave", sid, app, from,
+   seq, at, host, ... }` messages. Validate every one with `validateSync(msg, {
+   now: Date.now() })` (copy it into `fccard.js` like `validateCard`, or import it
+   from `/FreeCore/core/messenger.js`; same rules either way):
+   - exactly these keys, any other key (including `__proto__`, `constructor`)
+     refuses the message: common `v` (1), `type`, `sid`, `app` (`video`/`music`),
+     `from` (`/^[A-Za-z0-9_-]{8,32}$/`), `seq` (safe integer ≥ 0), `at` (epoch ms,
+     within 10 min of our clock), `host` (boolean, optional); `state` adds `t`
+     (0–1e7), `playing` (boolean), `rate` (0.25–4, refused outside), `track`
+     (integer 0–9999, optional); `hello` adds optional `item`
+     (`/^[A-Za-z0-9\-._~!$&'()*+,;=:@%/]{1,200}$/`) and `route` (`cleanRoute`);
+   - ≤ 1 KB of JSON, refused before parsing; the result is a fresh object, relay
+     that, never the original.
+4. **Answer the app (local only).** To every valid `hello` and `join`, and
+   whenever a bound session's state changes (chat switched, chat closed, ended),
+   post `{ v: 1, type: "relay", sid, app, status }` on the channel:
+   `"ready"` = bound to the chat that is open now and relaying; `"waiting"` = not
+   bound (card not sent / not joined yet) or its chat isn't the open one;
+   `"ended"` = the session ended here (the app ends it too). Never send a
+   `relay` message to the chat. If no messenger tab answers, the app shows
+   "Open FreeMessenger to watch together / listen along" with a button that opens
+   `/FreeMessenger/`; when it opens, answer the app's next hello (within 5 s).
+5. **App → chat.** For each valid message whose `sid` is bound and whose chat C
+   is the open chat (the active conversation in this tab; drop everything while
+   another chat or no chat is open): send
+   `sendPayload(C, { kind: "fc-sync", app, sid, m }, true)` exactly like the
+   Loft's `{ kind: "loft" }`: ephemeral, never stored, no notification, no
+   unread count, no chat-list preview, no search entry, no link preview, not
+   forwarded, not in backups. `m` is the validated copy; add nothing to it (no
+   username, no text). Rate limit per `sid`: ≤ 10/s (the app already stays well
+   under; drop the excess, keeping the newest `state`). Groups: to the group, as
+   the Loft does.
+6. **Chat → app.** A received payload must be exactly `{ kind, app, sid, m }`
+   (whitelist it like `cleanExtras`), ≤ 1.5 KB, and:
+   - `m` passes `validateSync(m, { now: Date.now() })`, with `m.sid === sid` and
+     `m.app === app`;
+   - `sid` is bound to *this* chat and this chat is the open one (else drop);
+   - `m.host === true` only from the binding's `hostMember` (guest side); on the
+     host's own side no chat member may send `host: true` (drop it), since the
+     host is this device;
+   - ≤ 30/s per sender and ≤ 60/s per chat (drop the excess);
+   then `bc.postMessage(validatedCopy)`. Never show these in the chat. Anything
+   else is dropped silently.
+7. **End.** A session ends when: the user taps **End** (show a small strip in
+   the chat, "Watching together · End" / "Listening along · End", while it is
+   bound and open; recommended), the chat is closed for good (left, deleted,
+   blocked), the user signs out, a `leave` arrives from the app tab, the app tab
+   sends nothing for 30 s (it says hello every 5 s), or (guest side) the host's
+   `leave` arrives from the chat. On end: forget the binding and post
+   `{ v: 1, type: "relay", sid, app, status: "ended" }`. Switching to another chat
+   is not an end: drop both ways and post `"waiting"`; switching back posts
+   `"ready"`.
+8. **Tests to add here** (with the FreeCore vectors): `validateSync` parity with
+   `FreeCore/core/messenger.js` (`tools/test-sync.test.mjs` has hostile messages
+   and a 20,000-case fuzz to reuse); relay only for a bound sid in the open chat;
+   Join asks before binding; `host: true` from a non-host member dropped; rate
+   limits; `relay` statuses on hello / chat switch / end; 30 s silence ends; no
+   `fc-sync` payload ever reaches storage, notifications or the chat list.
+
+A stand-in relay used in FreeCore's headless check (two isolated browser
+contexts, a 0–500 ms "chat" delay) behaved like steps 3–6 and kept host and guest
+within 0.5 s; FreeCore's `tools/test-sync.test.mjs` has the same relay in Node
+(`fakeMessenger`) as a reference.
 
 ## 3. Presence bridge (what FreeCore may see)
 
@@ -150,7 +235,8 @@ Links FreeCore makes from it: `/FreeMessenger/?action=new` (exists),
 5. The presence bridge publisher + the two settings + clearing on sign-out.
 6. The Apps drawer + pick listener (section 4).
 7. Event cards: date/time line, **Add to my calendar** button.
-8. Ephemeral `fc-sync` relay for watch together / listen along; optional `fc-loc`.
+8. Ephemeral `fc-sync` relay for watch together / listen along (the steps in
+   "Ephemeral sync" above); optional `fc-loc`.
 9. Tests: the FreeCore card vectors (`FreeCore/tools/test-messenger-bridge.test.mjs`
    has hostile routes and payloads to reuse), receiving a hostile `fc`, the bridge
    never containing a username or message text, pick id/origin/timeout checks.
@@ -189,3 +275,27 @@ when FreeCore sits next to this repo; skips only those parity tests otherwise).
   only in the active chat for a session the user started or accepted, re-check `m`
   with FreeVideo's `peerMessage` rules (a copy here, like `fccard.js`), relay both
   ways at ≤ 30/s, stop on chat close, tab close or 30 s of silence.
+- Update (FreeCore, 2026-12-04): the FreeCore half of 8 now exists (`fc-sync`
+  sessions in FreeVideo and FreeMusic) and the relayed object is the sync message
+  in "Ephemeral sync" above, not a `peerMessage`. The messenger half is steps 1–8
+  there.
+- Done (messenger, 2026-12-04): 8, `fc-sync`, in `fcsync.js` (its own copy of
+  `validateSync`, the relay as a small state machine with no DOM) and the
+  "Watch together / listen along" part of the Free apps section of `app.js`.
+  Host binds on Send of a live card (not in notes to yourself or broadcast
+  lists); guest binds on **Watch together** / **Listen along** → confirm →
+  **Join** (no button on forwarded or own cards). Sent with `sendEphemeral`
+  (the Loft's path, to every member of a group); received only as ephemeral
+  messages from a member of an existing chat, handled before anything that
+  stores, notifies or creates a group. Bindings live in memory and this tab's
+  `sessionStorage` (`fc-sync.bindings`), written with the opaque chat tokens
+  (and `=` / a member index for the host), never usernames; cleared on
+  sign-out. A binding the app tab has never spoken to yet (the guest hasn't
+  tapped Join in the app) gets 10 minutes instead of 30 s. On **End** (and
+  sign-out) the chat also gets a `leave` with this side's app `from` and the
+  next `seq`, so a host's End ends the guests' sessions too. If another
+  messenger tab on this device said `ready` for a session in the last 12 s,
+  an unbound tab doesn't answer that session's hellos with `waiting`.
+  Tests: `node --test tests/fcsync.test.mjs` (parity with FreeCore on its
+  hostile vectors and 20,000 fuzz cases, relay rules, and FreeCore's real
+  `startSync` / `joinSync` / `syncMedia` through two of these relays).

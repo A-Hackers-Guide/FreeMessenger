@@ -210,7 +210,7 @@ test("app.js: a card is checked again wherever it's used, and drawn as text with
   assert.match(fn("releaseMessage"), /m\.fc\) deliver/);
   assert.match(fn("previewText"), /if \(m\.fc\) return Fc\.cardLabel\(m\.fc\)/);
   const r = fn("renderMessage");
-  assert.match(r, /if \(m\.fc\) bubble\.appendChild\(fcCardEl\(m\.fc\)\)/);
+  assert.match(r, /if \(m\.fc\) bubble\.appendChild\(fcCardEl\(m\.fc, id, m\)\)/);
   assert.match(r, /if \(m\.fc\) \{\}\s*else if \(m\.preview\)/, "no link preview or link cards under a card");
   const el = fn("fcCardEl");
   assert.match(el, /const c = Fc\.messageCard\(card\)/);

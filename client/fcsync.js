@@ -1,0 +1,366 @@
+// Live "watch together" (FreeVideo) and "listen along" (FreeMusic): the
+// messenger's half of FreeCore's fc-sync sessions. See INTEGRATION.md,
+// "Ephemeral sync: watch together / listen along".
+//
+// A Free app tab on this site talks to us on BroadcastChannel("fc-sync"). Once
+// the user has bound a session to a chat (sent the live card there, or tapped
+// Join on one they received and confirmed), its messages go to that chat as
+// ephemeral { kind: "fc-sync", app, sid, m } payloads (the VR Loft's path:
+// never stored, never in history, backups or on the server), and the chat's
+// come back to the app tab. Only while that chat is the open one.
+//
+// This is the messenger's OWN copy of FreeCore's validateSync rules
+// (core/messenger.js); tests/fcsync.test.mjs runs both on the same vectors.
+// No DOM and no network: the channel, the sender, the clock and storage are
+// passed in.
+import { validateCard, cleanRoute } from "./fccard.js";
+
+export const SYNC_CHANNEL = "fc-sync";
+export const SYNC_VERSION = 1;
+export const SYNC_APPS = Object.freeze(["video", "music"]);
+export const SYNC_TYPES = Object.freeze(["hello", "join", "state", "leave"]);
+export const RELAY_STATUSES = Object.freeze(["ready", "waiting", "ended"]);
+export const SYNC_LIMITS = Object.freeze({
+  raw: 1024,            // characters of JSON, refused before parsing
+  item: 200,
+  tMax: 1e7,
+  rateMin: 0.25, rateMax: 4,
+  trackMax: 9999,
+  seqMax: Number.MAX_SAFE_INTEGER,
+  skewMs: 10 * 60e3,    // `at` further than this from our clock: dropped
+});
+export const SYNC_ID_RE = /^[A-Za-z0-9_-]{16,32}$/;
+const FROM_RE = /^[A-Za-z0-9_-]{8,32}$/;
+const ITEM_RE = /^[A-Za-z0-9\-._~!$&'()*+,;=:@%/]{1,200}$/;
+const COMMON_KEYS = ["v", "type", "sid", "app", "from", "seq", "at", "host"];
+const TYPE_KEYS = { hello: ["item", "route"], join: [], leave: [], state: ["t", "playing", "rate", "track"] };
+const own = (o, k) => o != null && Object.prototype.hasOwnProperty.call(o, k);
+const isPlain = (v) => v != null && typeof v === "object" && !Array.isArray(v);
+const finite = (n) => typeof n === "number" && Number.isFinite(n);
+
+// What the relay itself allows (INTEGRATION.md steps 2, 5, 6, 7).
+export const RELAY_LIMITS = Object.freeze({
+  payload: 1536,          // a chat payload, as JSON
+  outPerSec: 10,          // app -> chat, per session (the newest state waits for room)
+  inPerSender: 30,        // chat -> app, per sender per chat
+  inPerChat: 60,          // chat -> app, per chat
+  silenceMs: 30e3,        // the app tab quiet this long (it says hello every 5 s): ended
+  firstContactMs: 10 * 60e3, // a binding the app tab has never spoken to yet (the
+                          // guest still has to tap Join in the app): ended after this
+  maxAgeMs: 12 * 3600e3,  // bindings are forgotten after 12 h
+  staleOtherMs: 12e3,     // another messenger tab said "ready" this recently: it relays, we keep quiet
+});
+const STORE_KEY = "fc-sync.bindings"; // sessionStorage: this tab only, never fm.*
+
+/* ------------------------------------------------------------ validation */
+
+function syncInput(x) {
+  let raw = x;
+  if (typeof x !== "string") { try { raw = JSON.stringify(x); } catch (e) { return null; } }
+  if (typeof raw !== "string" || raw.length > SYNC_LIMITS.raw) return null;
+  let o;
+  try { o = JSON.parse(raw); } catch (e) { return null; }
+  return isPlain(o) ? o : null;
+}
+
+// validateSync(anything, { now }) -> a fresh, clean message or null. Never throws.
+// Strict: unknown keys (so "__proto__", "constructor"...) reject the whole message.
+export function validateSync(x, { now } = {}) {
+  const o = syncInput(x);
+  if (!o) return null;
+  const type = own(o, "type") ? o.type : null;
+  if (typeof type !== "string" || !SYNC_TYPES.includes(type)) return null;
+  const allowed = new Set([...COMMON_KEYS, ...TYPE_KEYS[type]]);
+  for (const k of Object.keys(o)) if (!allowed.has(k)) return null;
+  if (o.v !== SYNC_VERSION) return null;
+  if (typeof o.sid !== "string" || !SYNC_ID_RE.test(o.sid)) return null;
+  if (typeof o.app !== "string" || !SYNC_APPS.includes(o.app)) return null;
+  if (typeof o.from !== "string" || !FROM_RE.test(o.from)) return null;
+  if (!Number.isSafeInteger(o.seq) || o.seq < 0 || o.seq > SYNC_LIMITS.seqMax) return null;
+  if (!finite(o.at) || o.at < 1e12 || o.at > 1e14) return null;
+  if (finite(now) && Math.abs(o.at - now) > SYNC_LIMITS.skewMs) return null;
+  if (own(o, "host") && typeof o.host !== "boolean") return null;
+  const m = { v: SYNC_VERSION, type, sid: o.sid, app: o.app, from: o.from, seq: o.seq, at: o.at, host: o.host === true };
+  if (type === "state") {
+    if (!finite(o.t) || o.t < 0 || o.t > SYNC_LIMITS.tMax) return null;
+    if (typeof o.playing !== "boolean") return null;
+    if (!finite(o.rate) || o.rate < SYNC_LIMITS.rateMin || o.rate > SYNC_LIMITS.rateMax) return null;
+    m.t = o.t; m.playing = o.playing; m.rate = o.rate;
+    if (own(o, "track")) {
+      if (!Number.isInteger(o.track) || o.track < 0 || o.track > SYNC_LIMITS.trackMax) return null;
+      m.track = o.track;
+    }
+  } else if (type === "hello") {
+    if (own(o, "item")) { if (typeof o.item !== "string" || !ITEM_RE.test(o.item)) return null; m.item = o.item; }
+    if (own(o, "route")) { const r = cleanRoute(o.route); if (!r) return null; m.route = r; }
+  }
+  return m;
+}
+
+// Our own local-only answer, { v: 1, type: "relay", sid, app, status } (also
+// how we read another messenger tab's).
+export function validateRelay(x) {
+  const o = syncInput(x);
+  if (!o || o.type !== "relay") return null;
+  for (const k of Object.keys(o)) if (!["v", "type", "sid", "app", "status"].includes(k)) return null;
+  if (o.v !== SYNC_VERSION || typeof o.sid !== "string" || !SYNC_ID_RE.test(o.sid)) return null;
+  if (typeof o.app !== "string" || !SYNC_APPS.includes(o.app) || typeof o.status !== "string" || !RELAY_STATUSES.includes(o.status)) return null;
+  return { v: SYNC_VERSION, type: "relay", sid: o.sid, app: o.app, status: o.status };
+}
+
+// A live card (step 1): a valid card from FreeVideo or FreeMusic whose
+// data.sync is a session id. -> { sid, app, card } or null.
+export function liveCard(x) {
+  const c = isPlain(x) ? validateCard(x) : null;
+  if (!c || !SYNC_APPS.includes(c.app) || !c.data || typeof c.data.sync !== "string" || !SYNC_ID_RE.test(c.data.sync)) return null;
+  return { sid: c.data.sync, app: c.app, card: c };
+}
+export const joinLabel = (app) => (app === "music" ? "Listen along" : "Watch together");
+export const barLabel = (app) => (app === "music" ? "Listening along" : "Watching together");
+
+// A payload from the chat (step 6): exactly { kind, app, sid, m } (plus the
+// group id the transport adds), at most RELAY_LIMITS.payload of JSON.
+// -> { app, sid, m } with m NOT yet validated, or null.
+export function cleanSyncPayload(p) {
+  if (!isPlain(p)) return null;
+  let raw;
+  try { raw = JSON.stringify(p); } catch (e) { return null; }
+  if (typeof raw !== "string" || raw.length > RELAY_LIMITS.payload) return null;
+  for (const k of Object.keys(p)) if (!["kind", "app", "sid", "m", "gid"].includes(k)) return null;
+  if (p.kind !== "fc-sync" || typeof p.app !== "string" || !SYNC_APPS.includes(p.app)) return null;
+  if (typeof p.sid !== "string" || !SYNC_ID_RE.test(p.sid) || !isPlain(p.m)) return null;
+  return { app: p.app, sid: p.sid, m: p.m };
+}
+
+export function windowLimiter(n, ms, now) {
+  const times = [];
+  const prune = () => { const t = now(); while (times.length && t - times[0] >= ms) times.shift(); return t; };
+  return {
+    take() { const t = prune(); if (times.length >= n) return false; times.push(t); return true; },
+    wait() { prune(); return times.length < n ? 0 : Math.max(1, ms - (now() - times[0])); },
+  };
+}
+
+/* ----------------------------------------------------------------- relay */
+
+// syncRelay({ channel, send, openChat, chatOk, now, timers, storage, onChange })
+//   channel   a BroadcastChannel("fc-sync") (or a stand-in with postMessage /
+//             onmessage); null = no relaying at all
+//   send(chat, payload)   sends an EPHEMERAL payload to the chat (Loft path)
+//   openChat()            the chat open in this tab now, or null
+//   chatOk(chat)          false once the chat is gone (left, deleted, blocked)
+//   storage   sessionStorage (optional): bindings survive a reload of this tab
+//   pack      { chat(id), unchat(s), member(chat, name), unmember(chat, s) }:
+//             how a chat and the host member are written to storage (app.js
+//             uses the opaque chat tokens, so no username is ever written
+//             there); each may return null (then that binding isn't kept)
+//   onChange()            bindings changed (redraw the strip)
+const SAME = Object.freeze({ chat: (x) => x, unchat: (x) => x, member: (c, x) => x, unmember: (c, x) => x });
+export function syncRelay({ channel = null, send, openChat, chatOk = () => true, now = () => Date.now(),
+  setTimeout: setT = (f, ms) => setTimeout(f, ms), clearTimeout: clearT = (id) => clearTimeout(id),
+  storage = null, pack = SAME, onChange = () => {} } = {}) {
+  const bindings = new Map();       // sid -> binding
+  const otherReady = new Map();     // sid -> when another messenger tab last said "ready"
+  const inLimits = new Map();       // "chat\nsender" or "chat" -> limiter
+  const open = () => { try { return openChat() || null; } catch (e) { return null; } };
+  const ok = (chat) => { try { return !!chatOk(chat); } catch (e) { return false; } };
+  const post = (msg) => { try { if (channel) channel.postMessage(msg); } catch (e) {} };
+  const changed = () => { try { onChange(); } catch (e) {} };
+  const statusOf = (b) => (b.chat === open() ? "ready" : "waiting");
+  const tell = (b, status) => { b.posted = status; post({ v: SYNC_VERSION, type: "relay", sid: b.sid, app: b.app, status }); };
+
+  function save() {
+    if (!storage) return;
+    try {
+      const list = [];
+      for (const b of bindings.values()) {
+        const chat = pack.chat(b.chat);
+        const hostMember = b.role === "guest" ? pack.member(b.chat, b.hostMember) : undefined;
+        if (typeof chat !== "string" || !chat || (b.role === "guest" && (typeof hostMember !== "string" || !hostMember))) continue;
+        list.push({ sid: b.sid, app: b.app, chat, role: b.role, hostMember, since: b.since });
+      }
+      if (list.length) storage.setItem(STORE_KEY, JSON.stringify(list)); else storage.removeItem(STORE_KEY);
+    } catch (e) {}
+  }
+  function restore() {
+    if (!storage) return;
+    let list = null;
+    try { list = JSON.parse(storage.getItem(STORE_KEY) || "null"); } catch (e) { list = null; }
+    if (!Array.isArray(list)) return;
+    const t = now();
+    for (const x of list.slice(0, 32)) {
+      if (!isPlain(x) || typeof x.sid !== "string" || !SYNC_ID_RE.test(x.sid) || !SYNC_APPS.includes(x.app)) continue;
+      if (typeof x.chat !== "string" || !x.chat || x.chat.length > 80 || (x.role !== "host" && x.role !== "guest")) continue;
+      if (x.role === "guest" && (typeof x.hostMember !== "string" || !x.hostMember || x.hostMember.length > 80)) continue;
+      if (!finite(x.since) || x.since > t + 60e3 || t - x.since > RELAY_LIMITS.maxAgeMs) continue;
+      let chat = null, host = "";
+      try {
+        chat = pack.unchat(x.chat);
+        if (x.role === "guest") host = pack.unmember(chat, x.hostMember);
+      } catch (e) { chat = null; }
+      if (typeof chat !== "string" || !chat || (x.role === "guest" && (typeof host !== "string" || !host)) || !ok(chat)) continue;
+      bindings.set(x.sid, newBinding(x.sid, x.app, chat, x.role, host, x.since));
+    }
+    save();
+  }
+  function newBinding(sid, app, chat, role, hostMember, since = now()) {
+    const t = now();
+    return { sid, app, chat, role, hostMember: role === "guest" ? hostMember : "", since, heard: false, quietSince: t, lastApp: 0,
+      appFrom: "", appSeq: -1, posted: "", out: windowLimiter(RELAY_LIMITS.outPerSec, 1000, now), queued: null, flush: 0 };
+  }
+
+  function bind(card, chat, role, hostMember) {
+    const lc = liveCard(card);
+    if (!lc || typeof chat !== "string" || !chat) return null;
+    if (role === "guest" && (typeof hostMember !== "string" || !hostMember)) return null;
+    const old = bindings.get(lc.sid);
+    if (old) drop(old);
+    const b = newBinding(lc.sid, lc.app, chat, role, hostMember);
+    bindings.set(b.sid, b);
+    save();
+    tell(b, statusOf(b));
+    changed();
+    return { sid: b.sid, app: b.app, chat: b.chat, role: b.role };
+  }
+  function drop(b) {
+    if (b.flush) { clearT(b.flush); b.flush = 0; }
+    bindings.delete(b.sid);
+    for (const k of [...inLimits.keys()]) if (k === b.chat || k.indexOf(b.chat + "\n") === 0) inLimits.delete(k);
+  }
+  // Ends a session here: forget it and tell the app tab. tellChat: on the
+  // user's End (or sign-out) the people in the chat hear a leave from this
+  // side's app id, so a host's End ends it for the guests too.
+  function end(sid, { tellChat = false } = {}) {
+    const b = bindings.get(sid);
+    if (!b) return false;
+    if (tellChat && b.appFrom && b.chat === open() && ok(b.chat)) {
+      const leave = validateSync({ v: SYNC_VERSION, type: "leave", sid: b.sid, app: b.app, from: b.appFrom, seq: b.appSeq + 1, at: now(), host: b.role === "host" });
+      if (leave) toChat(b, leave);
+    }
+    drop(b);
+    save();
+    tell(b, "ended");
+    changed();
+    return true;
+  }
+
+  function toChat(b, m) {
+    try { send(b.chat, { kind: "fc-sync", app: b.app, sid: b.sid, m }); } catch (e) {}
+  }
+  function outgoing(b, m) {
+    if (m.type !== "state") {
+      // hello / join / leave are rare and needed: counted, never refused.
+      b.out.take();
+      toChat(b, m);
+      return;
+    }
+    if (b.out.take()) { b.queued = null; toChat(b, m); return; }
+    // Over the limit: only the newest state waits for room.
+    b.queued = m;
+    if (!b.flush) {
+      b.flush = setT(() => {
+        b.flush = 0;
+        const q = b.queued;
+        b.queued = null;
+        if (q && bindings.get(b.sid) === b && b.chat === open() && b.out.take()) toChat(b, q);
+      }, b.out.wait() || 100);
+    }
+  }
+
+  // Step 3-5: a message from an app tab on this device.
+  function fromApp(data) {
+    if (!isPlain(data)) return;
+    if (data.type === "relay") { // another messenger tab answering
+      const r = validateRelay(data);
+      if (r && r.status === "ready") otherReady.set(r.sid, now());
+      else if (r) otherReady.delete(r.sid);
+      if (otherReady.size > 256) otherReady.clear();
+      return;
+    }
+    const m = validateSync(data, { now: now() });
+    if (!m) return;
+    const b = bindings.get(m.sid);
+    if (!b || b.app !== m.app) {
+      if (m.type === "hello" || m.type === "join") {
+        const t = otherReady.get(m.sid);
+        // Another messenger tab relays this session: don't contradict it.
+        if (!(t && now() - t < RELAY_LIMITS.staleOtherMs)) post({ v: SYNC_VERSION, type: "relay", sid: m.sid, app: m.app, status: "waiting" });
+      }
+      return;
+    }
+    // On a guest's device the app tab is never the host.
+    if (b.role === "guest" && m.host) return;
+    b.heard = true;
+    b.lastApp = now();
+    if (!b.appFrom || b.appFrom === m.from) { b.appFrom = m.from; b.appSeq = Math.max(b.appSeq, m.seq); }
+    const status = statusOf(b);
+    if (m.type === "hello" || m.type === "join" || status !== b.posted) tell(b, status);
+    if (status === "ready") outgoing(b, m);
+    if (m.type === "leave" && (!b.appFrom || m.from === b.appFrom)) end(b.sid);
+  }
+
+  function limited(key, n) {
+    let l = inLimits.get(key);
+    if (!l) {
+      if (inLimits.size > 512) inLimits.clear();
+      l = windowLimiter(n, 1000, now);
+      inLimits.set(key, l);
+    }
+    return !l.take();
+  }
+
+  // Step 6: a payload that arrived in chat `chat` from member `sender`.
+  // -> true when it went to the app tab.
+  function fromChat(chat, sender, payload) {
+    const p = cleanSyncPayload(payload);
+    if (!p || typeof chat !== "string" || typeof sender !== "string" || !sender) return false;
+    const b = bindings.get(p.sid);
+    if (!b || b.chat !== chat || b.app !== p.app || chat !== open()) return false;
+    if (limited(chat + "\n" + sender, RELAY_LIMITS.inPerSender) || limited(chat, RELAY_LIMITS.inPerChat)) return false;
+    const m = validateSync(p.m, { now: now() });
+    if (!m || m.sid !== p.sid || m.app !== p.app) return false;
+    if (m.host && (b.role !== "guest" || sender !== b.hostMember)) return false;
+    post(m);
+    if (b.role === "guest" && m.host && m.type === "leave") end(b.sid);
+    return true;
+  }
+
+  // The open chat changed (or closed): ready / waiting for every session.
+  function chatChanged() {
+    for (const b of [...bindings.values()]) {
+      if (!ok(b.chat)) { end(b.sid); continue; }
+      const s = statusOf(b);
+      if (s !== b.posted) tell(b, s);
+      if (s !== "ready" && b.queued) b.queued = null;
+    }
+    changed();
+  }
+  // Once a second or so: silence, age and chats that are gone.
+  function tick() {
+    const t = now();
+    for (const b of [...bindings.values()]) {
+      if (!ok(b.chat)) end(b.sid);
+      else if (t - b.since > RELAY_LIMITS.maxAgeMs) end(b.sid);
+      else if (b.heard ? t - b.lastApp > RELAY_LIMITS.silenceMs : t - b.quietSince > RELAY_LIMITS.firstContactMs) end(b.sid);
+    }
+  }
+
+  if (channel) {
+    try {
+      if (typeof channel.addEventListener === "function") channel.addEventListener("message", (e) => fromApp(e && e.data));
+      else channel.onmessage = (e) => fromApp(e && e.data);
+    } catch (e) {}
+  }
+  restore();
+
+  return {
+    bindHost: (card, chat) => bind(card, chat, "host"),
+    bindGuest: (card, chat, hostMember) => bind(card, chat, "guest", hostMember),
+    fromApp, fromChat, chatChanged, tick, end,
+    endChat(chat) { let n = 0; for (const b of [...bindings.values()]) if (b.chat === chat && end(b.sid)) n++; return n; },
+    endAll(opts) { for (const b of [...bindings.values()]) end(b.sid, opts); try { storage && storage.removeItem(STORE_KEY); } catch (e) {} },
+    bound: (sid) => { const b = bindings.get(sid); return b ? { sid: b.sid, app: b.app, chat: b.chat, role: b.role, hostMember: b.hostMember } : null; },
+    forChat: (chat) => [...bindings.values()].filter((b) => b.chat === chat).map((b) => ({ sid: b.sid, app: b.app, role: b.role })),
+    get size() { return bindings.size; },
+  };
+}

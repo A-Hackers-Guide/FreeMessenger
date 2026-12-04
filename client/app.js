@@ -30,6 +30,7 @@ import * as Quality from "./quality.js";
 import * as Everyday from "./everyday.js";
 import * as Logic from "./logic.js";
 import * as Fc from "./fccard.js";
+import * as FcSync from "./fcsync.js";
 
 window.FM_LOADED = true;
 
@@ -431,6 +432,13 @@ async function handleIncoming(env) {
     return;
   }
   const id = p.gid ? "g:" + p.gid : env.from;
+  // Watch together / listen along (fcsync.js): ephemeral only, only from a
+  // member of a chat we already have, never stored, shown or notified.
+  if (p.kind === "fc-sync") {
+    const c = chats[id];
+    if (!env.ephemeral || !c || c.left || c.blocked || c.pending || (p.gid && (c.members || []).indexOf(env.from) === -1)) return;
+    return syncFromChat(id, env.from, p);
+  }
   if (p.gid && !acceptFromGroup(id, env.from)) return;
   // Announcement-only groups: only admins' messages count.
   if (p.gid && chats[id] && chats[id].adminsOnly && CHAT_KINDS.indexOf(p.kind) !== -1 && !isGroupAdmin(chats[id], env.from)) return;
@@ -1726,7 +1734,7 @@ function renderMessage(id, m) {
     if (m.loc) bubble.appendChild(locationCard(m.loc));
     if (m.game) bubble.appendChild(Games.render(m.game, me.username, (n) => (n === me.username ? "You" : shortName(n)), (cell) => playMove(id, m.mid, cell)));
     if (m.card) bubble.appendChild(contactCard(m.card.u));
-    if (m.fc) bubble.appendChild(fcCardEl(m.fc));
+    if (m.fc) bubble.appendChild(fcCardEl(m.fc, id, m));
     if (m.file) renderFile(id, m, bubble);
     // A card's own text ("Title", then "Open in FreeX: link") is what the card shows;
     // any other text that came with it is shown as well.
@@ -2207,6 +2215,7 @@ function openChat(id, opts = {}) {
   document.body.classList.add("in-convo");
   renderHeader();
   showComposerCard();
+  syncChatChanged();
   applyChatLook(id);
   if (!isGroup(id) && !isBroadcast(id) && id !== me.username) { refreshProfile(id); refreshPresence(); }
   const list = $("messages");
@@ -2257,6 +2266,7 @@ function closeChat() {
   active = null;
   clearDraft();
   showComposerCard();
+  syncChatChanged();
   document.body.classList.remove("in-convo");
   $("convo").hidden = true;
   $("empty").hidden = false;
@@ -4061,7 +4071,7 @@ function isOwnMessageLink(url) {
 // they're used (fccard.js); the page a card opens is always the registered
 // app's folder + its checked route, never an address from the message.
 
-function fcCardEl(card) {
+function fcCardEl(card, chatId, m) {
   const box = document.createElement("div");
   box.className = "fc-card";
   const c = Fc.messageCard(card);
@@ -4108,6 +4118,17 @@ function fcCardEl(card) {
   open.textContent = c.kind === "event" && c.app === "notes" ? "📅 Add to my calendar" : "Open in " + app.name;
   open.onclick = (e) => e.stopPropagation();
   box.append(icon, info, open);
+  // A live watch together / listen along card someone sent here (not
+  // forwarded: the forwarder isn't the host): Join, after asking.
+  const live = FcSync.liveCard(c);
+  if (live && m && !m.mine && !m.fwd && typeof m.from === "string" && m.from && m.from !== (me && me.username) && chatId && chats[chatId] && !chats[chatId].left && !chats[chatId].blocked) {
+    const join = document.createElement("button");
+    join.type = "button";
+    join.className = "fc-join";
+    join.textContent = (live.app === "music" ? "🎧 " : "🍿 ") + FcSync.joinLabel(live.app);
+    join.onclick = (e) => { e.stopPropagation(); askJoinSync(chatId, c, m.from); };
+    box.appendChild(join);
+  }
   return box;
 }
 
@@ -4164,6 +4185,10 @@ function sendComposerCard(text) {
   pendingSend = null;
   if (text) sendText(id, Quality.clip(text, 8000), opts);
   sendText(id, Fc.cardToText(card), Object.assign({ fc: card }, opts && opts.silent ? { silent: true } : {}));
+  // A live watch together / listen along card: you sent it, so this chat is
+  // where the session is relayed (fcsync.js). Not for notes to yourself or
+  // broadcast lists.
+  if (FcSync.liveCard(card) && id !== me.username && !isBroadcast(id)) fcSync.bindHost(card, id);
   showComposerCard();
   return true;
 }
@@ -4308,6 +4333,103 @@ function openAppsDrawer() {
   openDialog(d);
 }
 $("attach-fc-btn").onclick = () => { $("attach-menu").hidden = true; openAppsDrawer(); };
+
+// Watch together (FreeVideo) / listen along (FreeMusic), live over a chat.
+// fcsync.js has the rules: a session is relayed only after you sent its card
+// in a chat or joined it from one (and confirmed), only while that chat is
+// open here, as ephemeral messages (the VR Loft's path: never stored, never
+// in history, backups, notifications or the chat list).
+let fcSyncChannel = null;
+try { if (typeof BroadcastChannel === "function") fcSyncChannel = new BroadcastChannel(FcSync.SYNC_CHANNEL); } catch { fcSyncChannel = null; }
+let fcSyncStore = null;
+try { fcSyncStore = window.sessionStorage; } catch { fcSyncStore = null; }
+var fcSync = FcSync.syncRelay({ // var: openChat may run before this line does
+  channel: fcSyncChannel,
+  storage: fcSyncStore,
+  // To the chat: one person, or everyone in a group (as the Loft does).
+  send: (chat, payload) => sendEphemeral(chat, payload),
+  openChat: () => (me && active && chats[active] ? active : null),
+  chatOk: (chat) => !!(me && chats[chat] && !chats[chat].left && !chats[chat].blocked),
+  // This tab's sessionStorage keeps bindings across a reload, written with
+  // the opaque chat tokens and a member's place in the group: no usernames.
+  pack: {
+    chat: (id) => fcTokens.tokenFor(id),
+    unchat: (t) => chatForToken(t),
+    member: (chat, n) => (n === chat ? "=" : isGroup(chat) && chats[chat] && (chats[chat].members || []).indexOf(n) !== -1 ? String(chats[chat].members.indexOf(n)) : null),
+    unmember: (chat, x) => (x === "=" ? chat : isGroup(chat) && chats[chat] && /^\d{1,3}$/.test(x) ? (chats[chat].members || [])[Number(x)] || null : null),
+  },
+  onChange: () => renderSyncBar(),
+});
+setInterval(() => fcSync.tick(), 1000);
+function syncChatChanged() { if (fcSync) fcSync.chatChanged(); }
+function syncFromChat(id, from, p) { if (fcSync) fcSync.fromChat(id, from, p); }
+// "Watching together · End" while a session is bound to the open chat.
+function renderSyncBar() {
+  const bar = $("fc-sync-bar");
+  if (!bar) return;
+  const list = fcSync && active ? fcSync.forChat(active) : [];
+  clear(bar);
+  bar.hidden = !list.length;
+  for (const s of list) {
+    const row = document.createElement("div");
+    row.className = "fc-sync-row";
+    const t = document.createElement("span");
+    t.className = "grow";
+    t.textContent = (s.app === "music" ? "🎧 " : "🍿 ") + FcSync.barLabel(s.app);
+    const end = document.createElement("button");
+    end.type = "button";
+    end.className = "link";
+    end.textContent = "End";
+    end.setAttribute("aria-label", "End " + FcSync.barLabel(s.app).toLowerCase());
+    end.onclick = (e) => { e.stopPropagation(); fcSync.end(s.sid, { tellChat: true }); };
+    row.append(t, end);
+    bar.appendChild(row);
+  }
+}
+// Join asks first; nothing is bound until you tap Join here, and nothing is
+// joined until you tap Join in the app too.
+function askJoinSync(chatId, card, hostMember) {
+  const live = FcSync.liveCard(card);
+  const url = live && Fc.cardUrl(live.card);
+  if (!live || !url || !chats[chatId]) return;
+  const go = () => { try { window.open(url, "_blank", "noopener,noreferrer"); } catch {} };
+  const b = fcSync.bound(live.sid);
+  if (b && b.chat === chatId && b.role === "guest") return go();
+  const music = live.app === "music";
+  const appName = (Fc.appInfo(live.app) || { name: "the app" }).name;
+  const d = document.createElement("dialog");
+  d.className = "fc-apps-dialog";
+  d.setAttribute("aria-label", FcSync.joinLabel(live.app));
+  const h = document.createElement("h2");
+  h.textContent = FcSync.joinLabel(live.app);
+  const p = document.createElement("p");
+  p.dir = "auto";
+  p.textContent = (music ? "Listen along with " : "Watch together with ") + chatTitle(chatId) + "? While this chat is open, FreeMessenger passes play, pause, seeking and speed between your " + appName + " and theirs. Nothing else is shared.";
+  const row = document.createElement("div");
+  row.className = "row";
+  const close = () => { try { closeDialog(d); } catch {} if (d.parentNode) d.parentNode.removeChild(d); };
+  const cancel = document.createElement("button");
+  cancel.type = "button";
+  cancel.className = "ghost";
+  cancel.textContent = "Cancel";
+  cancel.onclick = (e) => { e.stopPropagation(); close(); };
+  const join = document.createElement("button");
+  join.type = "button";
+  join.className = "fc-join-confirm";
+  join.textContent = "Join";
+  join.onclick = (e) => {
+    e.stopPropagation();
+    close();
+    if (!chats[chatId] || chats[chatId].left || chats[chatId].blocked) return;
+    if (fcSync.bindGuest(live.card, chatId, hostMember)) go();
+  };
+  row.append(cancel, join);
+  d.append(h, p, row);
+  d.addEventListener("click", (e) => e.stopPropagation());
+  d.addEventListener("cancel", (e) => { e.preventDefault(); close(); });
+  document.body.appendChild(d);
+  openDialog(d);
+}
 
 // ---------- links from other apps and the home screen ----------
 //
@@ -4928,6 +5050,7 @@ if (/source=(android|app)/.test(location.search) || (window.matchMedia && window
 $("logout-btn").onclick = async () => {
   if (!confirm("Sign out of this browser? Your account only comes back with your backup file. Messages saved here will be removed.")) return;
   await Push.disable(conn);
+  fcSync.endAll({ tellChat: true }); // watch together / listen along ends
   fcBridge.clear(); // the Free apps forget this account too
   store.clearAll();
   await files.clearAll();
@@ -6160,6 +6283,7 @@ if (me) {
   if (USERNAME.test(hash)) $("invite-note").textContent = `@${hash} invited you. Pick a username to message them.`;
   // Nobody is signed in here: the Free apps shouldn't show an old unread count.
   try { if (localStorage.getItem(Fc.BRIDGE_KEY) != null) fcBridge.clear(); } catch {}
+  fcSync.endAll();
   // Shared from another app before signing in: keep it for after.
   if (rememberShare(new URLSearchParams(location.search))) {
     $("invite-note").textContent = "Sign in or create an account, then pick who to send your shared text to.";

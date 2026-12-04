@@ -1185,6 +1185,10 @@ body.picking #messages li[data-mid] .bubble { position: relative; }
 .fc-card .fc-when { font-weight: 600; opacity: 1 !important; }
 .fc-card .fc-open { grid-column: 1 / -1; justify-self: start; margin-top: 6px; padding: 6px 12px; border-radius: 999px; background: var(--fc); color: #fff !important; font-size: 14px; font-weight: 600; text-decoration: none !important; }
 .fc-chip { --fc: var(--accent); }
+.fc-card .fc-join { grid-column: 1 / -1; justify-self: start; margin-top: 2px; padding: 6px 12px; border-radius: 999px; border: 2px solid var(--fc); background: transparent; color: inherit; font: inherit; font-size: 14px; font-weight: 600; cursor: pointer; }
+.fc-sync-bar { display: grid; gap: 4px; }
+.fc-sync-bar[hidden] { display: none; }
+.fc-sync-row { display: flex; align-items: center; gap: 10px; font-weight: 600; }
 .fc-chip > div { border-left-color: var(--fc); }
 .fc-chip > div strong { color: var(--fc); }
 .fc-chip > div span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
